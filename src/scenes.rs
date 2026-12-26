@@ -16,7 +16,7 @@ use crate::surface::Place;
 use crate::system::{self, Power};
 use crate::{lyrics, t};
 
-pub const WIDTH: f64 = 560.0;
+pub const WIDTH: f64 = 440.0;
 const HALF: f64 = WIDTH / 2.0;
 const HEIGHT: f64 = 122.0;
 const PANEL: f64 = 96.0;
@@ -152,6 +152,8 @@ pub struct Scene {
     pub size: CGSize,
     pub radius: f64,
     pub content: Retained<CALayer>,
+    pub body: Retained<CALayer>,
+    pub marker: Option<Retained<CALayer>>,
     pub hits: Vec<Hit>,
     pub clock: Option<Clock>,
     pub bubble: Option<(Retained<CALayer>, Act)>,
@@ -159,11 +161,14 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(kind: Kind, size: CGSize, radius: f64) -> Scene {
+        let content = CALayer::new();
         Scene {
             kind,
             size,
             radius,
-            content: CALayer::new(),
+            body: content.clone(),
+            content,
+            marker: None,
             hits: Vec::new(),
             clock: None,
             bubble: None,
@@ -171,7 +176,7 @@ impl Scene {
     }
 
     fn add(&self, layer: &CALayer) {
-        self.content.addSublayer(layer);
+        self.body.addSublayer(layer);
     }
 
     fn text(&self, value: &str, style: Type, frame: CGRect, align: Align) {
@@ -506,6 +511,8 @@ impl Painter<'_> {
         if !self.locked {
             self.paint_header(&mut scene, tab);
         }
+        scene.body = CALayer::new();
+        scene.content.addSublayer(&scene.body);
         match tab {
             Tab::Music => self.paint_music(&mut scene),
             Tab::Shelf => self.paint_shelf(&mut scene),
@@ -524,65 +531,88 @@ impl Painter<'_> {
 
     fn paint_header(&self, scene: &mut Scene, selected: Tab) {
         let middle = self.middle();
-        let tabs = [
-            (Tab::Claude, "sparkles", !self.requests.is_empty()),
-            (Tab::Call, "phone.fill", self.call.is_some()),
-            (Tab::Music, "music.note", true),
-            (Tab::Shelf, "tray.full.fill", true),
-            (Tab::Timer, "timer", true),
-            (Tab::Calendar, "calendar", true),
-            (
-                Tab::Clips,
-                "doc.on.clipboard.fill",
-                settings::on(Key::Clips),
-            ),
+        let tint = |tab: Tab| if tab == selected { WHITE } else { GRAY };
+        let mut tabs = vec![
+            (Tab::Music, "music.note"),
+            (Tab::Shelf, "tray.full.fill"),
+            (Tab::Timer, "timer"),
+            (Tab::Calendar, "calendar"),
         ];
-        for (index, (tab, symbol, _)) in tabs.into_iter().filter(|(.., shown)| *shown).enumerate() {
-            let x = -HALF + 25.0 + 25.5 * index as f64;
-            if tab == selected {
-                scene.add(&layers::fill(
-                    rect(x - 12.5, middle - 11.0, 25.0, 22.0),
-                    WHITE,
-                    0.18,
-                    9.0,
-                ));
-            }
-            let tint = if tab == selected { WHITE } else { GRAY };
-            scene.icon(symbol, 11.5, tint, (x, middle), 12.5, Act::Open(tab));
+        if settings::on(Key::Clips) {
+            tabs.push((Tab::Clips, "doc.on.clipboard.fill"));
         }
-        let tint = match self.power {
-            Power { plugged: true, .. } => GREEN,
-            Power { percent, .. } if percent <= 20.0 => RED,
-            _ if system::low_power() => YELLOW,
-            _ => WHITE,
-        };
-        scene.icon(
-            "gearshape.fill",
-            12.0,
-            GRAY,
-            (HALF - 26.0, middle),
-            13.0,
-            Act::Menu,
-        );
-        scene.add(&layers::battery(
-            (HALF - 60.0, middle),
-            self.power.percent,
-            tint,
-            false,
-        ));
-        let mut x = HALF - 96.0;
-        if self.update.is_some() {
-            let frame = rect(x - 64.0, middle - 11.0, 78.0, 22.0);
-            scene.pill(t("Pobierz", "Download"), BLUE, 1.0, frame, Act::Download);
-            x -= 82.0;
-        }
+        let free = HALF - self.place.notch.width / 2.0;
+        let step = ((free - 39.0) / (tabs.len() - 1) as f64).min(25.5);
+        let mut icons: Vec<_> = tabs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (tab, symbol))| {
+                (
+                    -HALF + 25.0 + step * index as f64,
+                    symbol,
+                    tint(tab),
+                    Act::Open(tab),
+                )
+            })
+            .collect();
+
         let filled = match selected {
             Tab::Shelf => !self.shelf.items.is_empty(),
             Tab::Clips => !self.clips.is_empty(),
             _ => false,
         };
-        if filled {
-            scene.icon("trash.fill", 11.0, GRAY, (x, middle), 13.0, Act::Clear);
+        let extra: Vec<_> = [
+            (
+                self.call.is_some(),
+                "phone.fill",
+                tint(Tab::Call),
+                Act::Open(Tab::Call),
+            ),
+            (
+                !self.requests.is_empty(),
+                "sparkles",
+                tint(Tab::Claude),
+                Act::Open(Tab::Claude),
+            ),
+            (filled, "trash.fill", GRAY, Act::Clear),
+        ]
+        .into_iter()
+        .filter(|(shown, ..)| *shown)
+        .collect();
+        icons.push((HALF - 26.0, "gearshape.fill", GRAY, Act::Menu));
+        let mut x = HALF - 39.0;
+        let room = free - 41.0 - 25.0 * extra.len() as f64;
+        if self.update.is_some() && room >= 60.0 {
+            let frame = rect(x - 58.0, middle - 10.0, 58.0, 20.0);
+            scene.pill(t("Pobierz", "Download"), BLUE, 1.0, frame, Act::Download);
+            x -= 60.0;
+        } else if room >= 31.0 {
+            let tint = match self.power {
+                Power { plugged: true, .. } => GREEN,
+                Power { percent, .. } if percent <= 20.0 => RED,
+                _ if system::low_power() => YELLOW,
+                _ => WHITE,
+            };
+            scene.add(&layers::battery(
+                (x - 17.0, middle),
+                self.power.percent,
+                tint,
+                false,
+            ));
+            x -= 31.0;
+        }
+        for (_, symbol, tint, act) in extra {
+            icons.push((x - 12.5, symbol, tint, act));
+            x -= 25.0;
+        }
+        for (x, symbol, tint, act) in icons {
+            if act == Act::Open(selected) {
+                let marker =
+                    layers::fill(rect(x - 12.0, middle - 11.0, 24.0, 22.0), WHITE, 0.18, 9.0);
+                scene.add(&marker);
+                scene.marker = Some(marker);
+            }
+            scene.icon(symbol, 11.5, tint, (x, middle), 12.0, act);
         }
     }
 
@@ -596,7 +626,7 @@ impl Painter<'_> {
             );
         };
         let frame = rect(-HALF + EDGE, top, PANEL, PANEL);
-        self.artwork(&scene.content, media, frame, 14.0);
+        self.artwork(&scene.body, media, frame, 14.0);
         if !self.locked {
             scene.hit(frame, Act::Player);
         }
@@ -728,7 +758,7 @@ impl Painter<'_> {
                 rect(-HALF + EDGE, y, WIDTH - 2.0 * EDGE, 20.0),
                 Align::Center,
             );
-            layers::fade_in(&line);
+            layers::fade_in(&line, 0.0);
             scene.add(&line);
             if let Some((_, next)) = next {
                 scene.text(
@@ -765,7 +795,7 @@ impl Painter<'_> {
         scene.text(
             &call.name,
             TITLE,
-            rect(-HALF + 98.0, top + 9.0, 260.0, 20.0),
+            rect(-HALF + 98.0, top + 9.0, 205.0, 20.0),
             Align::Left,
         );
         let since = *since;
@@ -775,7 +805,7 @@ impl Painter<'_> {
                 tint: GREEN,
                 ..BODY
             },
-            rect(-HALF + 98.0, top + 30.0, 260.0, 18.0),
+            rect(-HALF + 98.0, top + 30.0, 205.0, 18.0),
             Align::Left,
         );
         scene.add(&label);
@@ -837,7 +867,7 @@ impl Painter<'_> {
                 "Start",
                 ORANGE,
                 1.0,
-                rect(HALF - EDGE - 150.0, top + 9.0, 150.0, 38.0),
+                rect(HALF - EDGE - 116.0, top + 9.0, 116.0, 38.0),
                 Act::TimerStart,
             );
             let step = (WIDTH - 2.0 * EDGE + 8.0) / PRESETS.len() as f64;
@@ -944,7 +974,7 @@ impl Painter<'_> {
                 Align::Left,
             );
             let room = if meeting.link.is_some() {
-                330.0
+                WIDTH - 218.0
             } else {
                 WIDTH - 118.0
             };
@@ -1028,7 +1058,7 @@ impl Painter<'_> {
             return;
         };
         let top = self.top();
-        scene.size.height += 34.0;
+        scene.size.height += 62.0;
         let more = if self.requests.len() > 1 {
             format!("  +{}", self.requests.len() - 1)
         } else {
@@ -1042,7 +1072,7 @@ impl Painter<'_> {
             Align::Left,
         );
         scene.add(&layers::fill(
-            rect(-HALF + EDGE, top + 26.0, WIDTH - 2.0 * EDGE, 64.0),
+            rect(-HALF + EDGE, top + 26.0, WIDTH - 2.0 * EDGE, 92.0),
             WHITE,
             0.09,
             12.0,
@@ -1065,7 +1095,7 @@ impl Painter<'_> {
                     "Too long to show in full. Check it in the terminal.",
                 ),
                 BODY,
-                rect(-HALF, top + 49.0, WIDTH, 18.0),
+                rect(-HALF, top + 63.0, WIDTH, 18.0),
                 Align::Center,
             ),
         }
@@ -1079,7 +1109,7 @@ impl Painter<'_> {
         for (index, (answer, tint, alpha)) in choices.into_iter().take(shown).enumerate() {
             let frame = rect(
                 -HALF + EDGE + index as f64 * step,
-                top + 99.0,
+                top + 127.0,
                 step - 8.0,
                 32.0,
             );

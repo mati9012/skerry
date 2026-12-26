@@ -17,6 +17,7 @@ const CANVAS: CGSize = CGSize {
     height: 340.0,
 };
 const EAR: f64 = 6.0;
+const SLIDE: f64 = 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
@@ -203,8 +204,13 @@ impl Surface {
             scene.size.height += 4.0;
         }
         let old = std::mem::replace(&mut self.scene, scene);
+        let switched = changed && open && matches!(old.kind, Kind::Open(_));
+        let had_bubble = old.bubble.is_some();
         still(|| self.clip.addSublayer(&self.scene.content));
-        if changed {
+        if switched {
+            self.switch(old);
+            self.dim();
+        } else if changed {
             layers::vanish(old.content);
             layers::appear(&self.scene.content);
             self.dim();
@@ -212,9 +218,28 @@ impl Surface {
             still(|| old.content.removeFromSuperlayer());
         }
         self.shape(tuning, open);
-        self.show_bubble(old.bubble.is_some());
+        self.show_bubble(had_bubble);
         self.place_sensor();
         self.view.set_hits(&self.scene.hits, self.place.top);
+    }
+
+    fn switch(&self, old: Scene) {
+        let mut shift = SLIDE;
+        if let (Some(from), Some(to)) = (&old.marker, &self.scene.marker) {
+            let (start, end) = (from.position(), to.position());
+            if end.x < start.x {
+                shift = -SLIDE;
+            }
+            still(|| {
+                from.setHidden(true);
+                to.setPosition(start);
+            });
+            layers::spring_position(to, end, CLOSE);
+        }
+        layers::spring_number(&self.scene.body, "transform.translation.x", shift, CLOSE);
+        layers::fade_in(&self.scene.body, 0.07);
+        layers::slide_out(&old.body, -shift / 2.0);
+        layers::fade_away(old.content, 0.08);
     }
 
     fn shape(&self, tuning: Spring, open: bool) {

@@ -129,6 +129,16 @@ fn drag(paths: &[PathBuf]) -> Retained<Drag> {
 
 type Step = (f64, Box<dyn FnOnce() + Send>);
 
+fn flip() {
+    let tabs = [Tab::Music, Tab::Timer, Tab::Calendar, Tab::Shelf];
+    for (index, tab) in tabs.into_iter().enumerate() {
+        after(1.0 + 1.5 * index as f64, move || {
+            with(|ui| ui.perform(Act::Open(tab)));
+        });
+    }
+    after(7.0, || std::process::exit(0));
+}
+
 fn listen() {
     after(1.0, || {
         with(|ui| ui.perform(Act::Open(Tab::Music)));
@@ -168,6 +178,9 @@ fn next(mut steps: VecDeque<Step>) {
 static HOOK: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn run() {
+    if std::env::args().any(|argument| argument == "flip") {
+        return flip();
+    }
     if std::env::args().any(|argument| argument == "music") {
         return listen();
     }

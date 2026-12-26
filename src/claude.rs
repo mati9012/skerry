@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::post;
 
 const PATIENCE: Duration = Duration::from_secs(60);
-const LINE: usize = 74;
-const LINES: usize = 4;
+const LINE: usize = 56;
+const LINES: usize = 6;
 const NEEDS_ANSWERS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
 pub struct Request {

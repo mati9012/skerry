@@ -9,11 +9,11 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGPath};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CAFrameRateRange, CAKeyframeAnimation, CALayer, CAMediaTiming,
-    CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction,
-    kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight, kCAAnimationDiscrete,
-    kCACornerCurveContinuous, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
-    kCAMediaTimingFunctionLinear, kCATruncationEnd,
+    CABasicAnimation, CACurrentMediaTime, CAFrameRateRange, CAKeyframeAnimation, CALayer,
+    CAMediaTiming, CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATextLayer,
+    CATransaction, kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight, kCAAnimationDiscrete,
+    kCACornerCurveContinuous, kCAFillModeBackwards, kCAGravityResizeAspect,
+    kCAGravityResizeAspectFill, kCAMediaTimingFunctionLinear, kCATruncationEnd,
 };
 
 pub type Rgb = (f64, f64, f64);
@@ -330,23 +330,35 @@ pub fn appear(layer: &CALayer) {
 }
 
 pub fn vanish(layer: Retained<CALayer>) {
-    fade(&layer, 0.0, 0.14);
     if add_blur(&layer) {
         let blur = basic("filters.blur.inputRadius", 0.0, 12.0, 0.14);
         layer.addAnimation_forKey(&blur, None);
     }
+    fade_away(layer, 0.14);
+}
+
+pub fn fade_away(layer: Retained<CALayer>, seconds: f64) {
+    fade(&layer, 0.0, seconds);
     let layer = SendLayer(layer);
-    crate::after(0.16, move || {
+    crate::after(seconds + 0.02, move || {
         let layer = layer;
         layer.0.removeFromSuperlayer();
     });
 }
 
+pub fn slide_out(layer: &CALayer, distance: f64) {
+    let slide = basic("transform.translation.x", 0.0, distance, 0.1);
+    layer.addAnimation_forKey(&slide, None);
+}
+
 struct SendLayer(Retained<CALayer>);
 unsafe impl Send for SendLayer {}
 
-pub fn fade_in(layer: &CALayer) {
-    layer.addAnimation_forKey(&basic("opacity", 0.0, 1.0, 0.25), None);
+pub fn fade_in(layer: &CALayer, delay: f64) {
+    let animation = basic("opacity", 0.0, 1.0, 0.2);
+    animation.setBeginTime(CACurrentMediaTime() + delay);
+    animation.setFillMode(unsafe { kCAFillModeBackwards });
+    layer.addAnimation_forKey(&animation, None);
 }
 
 pub fn bar(frame: CGRect, share: f64, tint: Rgb) -> Retained<CALayer> {

@@ -28,10 +28,11 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
     NSApplicationDidChangeScreenParametersNotification, NSControlStateValueOn, NSEvent, NSMenu,
-    NSMenuItem, NSView, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSMenuItem, NSRunningApplication, NSView, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
-    NSDistributedNotificationCenter, NSLocale, NSNotificationCenter, NSObject, NSString, ns_string,
+    NSBundle, NSDistributedNotificationCenter, NSLocale, NSNotificationCenter, NSObject, NSString,
+    ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
@@ -294,6 +295,18 @@ pub fn show_menu(origin: Option<(&NSEvent, &NSView)>) {
     }
 }
 
+fn replace_older_copy() {
+    let Some(id) = NSBundle::mainBundle().bundleIdentifier() else {
+        return;
+    };
+    let me = std::process::id() as i32;
+    for app in NSRunningApplication::runningApplicationsWithBundleIdentifier(&id) {
+        if app.processIdentifier() != me {
+            app.terminate();
+        }
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("claude-hook") {
         return claude::hook();
@@ -301,12 +314,16 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    replace_older_copy();
     ISLAND.set(Some(Island::new(mtm)));
     with(Island::start_player);
     system::start(|event| {
         with(|ui| ui.event(event));
     });
     calendar::watch();
+    if !cfg!(feature = "e2e") && calendar::access() == calendar::Access::Unasked {
+        calendar::ask();
+    }
     clips::watch();
     levels::watch();
     claude::listen();
