@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B1D4D"/>
+      <stop offset="0.55" stop-color="#6B4BB8"/>
+      <stop offset="1" stop-color="#FF8A5C"/>
+    </linearGradient>
+    <linearGradient id="far" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3FB6D9"/>
+      <stop offset="1" stop-color="#1A5FA8"/>
+    </linearGradient>
+    <linearGradient id="near" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1F7FC4"/>
+      <stop offset="1" stop-color="#0B2A5E"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sky)"/>
+    <circle cx="512" cy="560" r="230" fill="#FFD08A" fill-opacity="0.35"/>
+    <path d="M100 610 C200 570 300 570 400 610 S600 650 700 610 S850 570 924 610 V924 H100 Z" fill="url(#far)"/>
+    <rect x="232" y="452" width="560" height="236" rx="118" fill="#000000"/>
+    <circle cx="672" cy="566" r="38" fill="#FFB347"/>
+    <rect x="330" y="546" width="20" height="40" rx="10" fill="#FFFFFF"/>
+    <rect x="366" y="520" width="20" height="92" rx="10" fill="#FFFFFF"/>
+    <rect x="402" y="536" width="20" height="60" rx="10" fill="#FFFFFF"/>
+    <rect x="438" y="550" width="20" height="32" rx="10" fill="#FFFFFF"/>
+    <path d="M100 690 C190 640 290 640 390 690 S590 740 690 690 S850 640 924 690 V924 H100 Z" fill="url(#near)"/>
+  </g>
+</svg>
