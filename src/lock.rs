@@ -1,8 +1,12 @@
+use std::sync::OnceLock;
+
 use objc2_app_kit::NSWindow;
 use objc2_core_foundation::CFArray;
 use objc2_foundation::{NSArray, NSNumber};
 
 const ABOVE_LOCK_SCREEN: i32 = 400;
+
+static SPACE: OnceLock<i32> = OnceLock::new();
 
 #[link(name = "SkyLight", kind = "framework")]
 unsafe extern "C" {
@@ -26,10 +30,13 @@ pub fn raise(windows: &[&NSWindow]) {
     let numbers = NSArray::from_retained_slice(&numbers);
     unsafe {
         let connection = SLSMainConnectionID();
-        let space = SLSSpaceCreate(connection, 1, 0);
-        SLSSpaceSetAbsoluteLevel(connection, space, ABOVE_LOCK_SCREEN);
-        let spaces = NSArray::from_retained_slice(&[NSNumber::new_i32(space)]);
-        SLSShowSpaces(connection, cast(&spaces));
+        let space = *SPACE.get_or_init(|| {
+            let space = SLSSpaceCreate(connection, 1, 0);
+            SLSSpaceSetAbsoluteLevel(connection, space, ABOVE_LOCK_SCREEN);
+            let spaces = NSArray::from_retained_slice(&[NSNumber::new_i32(space)]);
+            SLSShowSpaces(connection, cast(&spaces));
+            space
+        });
         SLSSpaceAddWindowsAndRemoveFromSpaces(connection, space, cast(&numbers), 7);
     }
 }

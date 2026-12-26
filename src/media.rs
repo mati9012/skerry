@@ -3,14 +3,11 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
 use objc2::AnyThread;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSBitmapImageRep, NSImage};
-use objc2_foundation::{
-    NSData, NSDataBase64DecodingOptions, NSDictionary, NSJSONReadingOptions, NSJSONSerialization,
-    NSNumber, NSString,
-};
+use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSString};
+use serde_json::Value;
 
 use crate::layers::{self, Rgb, WHITE};
 
@@ -22,6 +19,8 @@ run();"#;
 pub const TOGGLE: i32 = 2;
 pub const NEXT: i32 = 4;
 pub const PREVIOUS: i32 = 5;
+pub const LIKE: i32 = 21;
+pub const REPEAT_ONE: i64 = 2;
 
 #[derive(Default, Clone)]
 pub struct Media {
@@ -32,6 +31,9 @@ pub struct Media {
     pub elapsed: f64,
     pub timestamp: f64,
     pub playing: bool,
+    pub shuffle: Option<i64>,
+    pub repeat: Option<i64>,
+    pub liked: Option<bool>,
     pub artwork: Option<Retained<NSImage>>,
     pub tint: Rgb,
 }
@@ -50,23 +52,9 @@ impl Media {
     }
 
     pub fn parse(line: &str, previous: Option<&Media>) -> Option<Media> {
-        let data = NSData::with_bytes(line.as_bytes());
-        let object = NSJSONSerialization::JSONObjectWithData_options_error(&data, NSJSONReadingOptions(0))
-        .ok()?;
-        let fields = object.downcast::<NSDictionary>().ok()?;
-        let get = |key: &str| -> Option<Retained<AnyObject>> {
-            fields.objectForKey(&NSString::from_str(key))
-        };
-        let text = |key| {
-            get(key)
-                .and_then(|value| value.downcast::<NSString>().ok())
-                .map(|value| value.to_string())
-        };
-        let number = |key| {
-            get(key)
-                .and_then(|value| value.downcast::<NSNumber>().ok())
-                .map_or(0.0, |value| value.as_f64())
-        };
+        let fields: Value = serde_json::from_str(line).ok()?;
+        let text = |key: &str| fields[key].as_str().map(String::from);
+        let number = |key: &str| fields[key].as_f64().unwrap_or_default();
         let title = text("title").filter(|title| !title.is_empty())?;
         let (artwork, tint) = match text("artwork") {
             Some(encoded) => {
@@ -89,9 +77,16 @@ impl Media {
             elapsed: number("elapsed"),
             timestamp: number("timestamp"),
             playing: number("rate") > 0.0,
+            shuffle: fields["shuffle"].as_i64(),
+            repeat: fields["repeat"].as_i64(),
+            liked: fields["liked"].as_i64().map(|liked| liked == 1),
             artwork,
             tint,
         })
+    }
+
+    pub fn song(&self) -> (String, String) {
+        (self.title.clone(), self.artist.clone())
     }
 }
 
@@ -102,8 +97,13 @@ fn accent(image: &NSImage) -> Option<Rgb> {
     let mut sum = [0.0; 4];
     for row in 0..12 {
         for column in 0..12 {
-            let pixel = bitmap.colorAtX_y(width * (2 * column + 1) / 24, height * (2 * row + 1) / 24)?;
-            let rgb = [pixel.redComponent(), pixel.greenComponent(), pixel.blueComponent()];
+            let pixel =
+                bitmap.colorAtX_y(width * (2 * column + 1) / 24, height * (2 * row + 1) / 24)?;
+            let rgb = [
+                pixel.redComponent(),
+                pixel.greenComponent(),
+                pixel.blueComponent(),
+            ];
             let high = rgb.iter().copied().fold(0.0, f64::max);
             let low = rgb.iter().copied().fold(1.0, f64::min);
             let weight = (high - low).powi(2) + 0.0005;
@@ -129,7 +129,10 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(on_line: impl Fn(String) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> Option<Player> {
+    pub fn start(
+        on_line: impl Fn(String) + Send + 'static,
+        on_end: impl FnOnce() + Send + 'static,
+    ) -> Option<Player> {
         let mut child = Command::new("/usr/bin/perl")
             .args(["-MDynaLoader", "-e", LOADER])
             .arg(library()?)
@@ -149,12 +152,8 @@ impl Player {
         Some(Player { child, input })
     }
 
-    pub fn send(&mut self, command: i32) {
-        let _ = writeln!(self.input, "send {command}");
-    }
-
-    pub fn seek(&mut self, seconds: f64) {
-        let _ = writeln!(self.input, "seek {seconds}");
+    pub fn send(&mut self, request: &str) {
+        let _ = writeln!(self.input, "{request}");
     }
 }
 
@@ -166,7 +165,12 @@ impl Drop for Player {
 }
 
 fn library() -> Option<PathBuf> {
-    let folder = std::env::current_exe().ok()?.canonicalize().ok()?.parent()?.to_path_buf();
+    let folder = std::env::current_exe()
+        .ok()?
+        .canonicalize()
+        .ok()?
+        .parent()?
+        .to_path_buf();
     [
         folder.join("../Frameworks/libskerry_media.dylib"),
         folder.join("libskerry_media.dylib"),
@@ -181,7 +185,11 @@ mod tests {
 
     #[test]
     fn keeps_artwork_until_helper_sends_a_new_one() {
-        let mut first = Media::parse(r#"{"title":"A","rate":1,"duration":200,"elapsed":10}"#, None).unwrap();
+        let mut first = Media::parse(
+            r#"{"title":"A","rate":1,"duration":200,"elapsed":10}"#,
+            None,
+        )
+        .unwrap();
         first.tint = (0.1, 0.2, 0.3);
         assert!(first.playing);
         let same = Media::parse(r#"{"title":"A","rate":0}"#, Some(&first)).unwrap();
@@ -198,9 +206,18 @@ mod tests {
 
     #[test]
     fn position_stays_inside_the_track() {
-        let media = Media { playing: true, timestamp: 1.0, elapsed: 5.0, duration: 100.0, ..Default::default() };
+        let media = Media {
+            playing: true,
+            timestamp: 1.0,
+            elapsed: 5.0,
+            duration: 100.0,
+            ..Default::default()
+        };
         assert_eq!(media.position(), 100.0);
-        let paused = Media { playing: false, ..media };
+        let paused = Media {
+            playing: false,
+            ..media
+        };
         assert_eq!(paused.position(), 5.0);
     }
 }

@@ -17,13 +17,23 @@ pub struct Item {
 
 impl Item {
     pub fn name(&self) -> String {
-        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn new(url: Retained<NSURL>, bookmark: Retained<NSData>) -> Option<Item> {
         let path = PathBuf::from(url.path()?.to_string());
         let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path.to_str()?));
-        Some(Item { url, path, icon, previewed: false, bookmark })
+        Some(Item {
+            url,
+            path,
+            icon,
+            previewed: false,
+            bookmark,
+        })
     }
 }
 
@@ -36,14 +46,19 @@ pub struct Shelf {
 impl Shelf {
     pub fn load() -> Shelf {
         let mut shelf = Shelf::default();
-        let Some(saved) = NSUserDefaults::standardUserDefaults().arrayForKey(ns_string!("shelf")) else {
+        let Some(saved) = NSUserDefaults::standardUserDefaults().arrayForKey(ns_string!("shelf"))
+        else {
             return shelf;
         };
-        for bookmark in saved.iter().filter_map(|value| value.downcast::<NSData>().ok()) {
+        for bookmark in saved
+            .iter()
+            .filter_map(|value| value.downcast::<NSData>().ok())
+        {
             let url = unsafe {
                 NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
                     &bookmark,
-                    NSURLBookmarkResolutionOptions::WithoutUI | NSURLBookmarkResolutionOptions::WithoutMounting,
+                    NSURLBookmarkResolutionOptions::WithoutUI
+                        | NSURLBookmarkResolutionOptions::WithoutMounting,
                     None,
                     std::ptr::null_mut(),
                 )
@@ -65,16 +80,19 @@ impl Shelf {
             .collect();
         let bookmarks = NSArray::from_retained_slice(&bookmarks);
         unsafe {
-            NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&bookmarks), ns_string!("shelf"));
+            NSUserDefaults::standardUserDefaults()
+                .setObject_forKey(Some(&bookmarks), ns_string!("shelf"));
         }
     }
 
     pub fn add(&mut self, url: &NSURL) -> bool {
-        let Ok(bookmark) = url.bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
-            NSURLBookmarkCreationOptions(0),
-            None,
-            None,
-        ) else {
+        let Ok(bookmark) = url
+            .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                NSURLBookmarkCreationOptions(0),
+                None,
+                None,
+            )
+        else {
             return false;
         };
         let Some(item) = url.filePathURL().and_then(|url| Item::new(url, bookmark)) else {
@@ -112,7 +130,8 @@ impl Shelf {
 
 fn discard(item: &Item) {
     if owned(&item.path) {
-        let _ = NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&item.url, None);
+        let _ =
+            NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&item.url, None);
     }
 }
 
@@ -121,7 +140,8 @@ fn owned(path: &Path) -> bool {
 }
 
 pub fn received_folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skerry/Received")
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Library/Application Support/Skerry/Received")
 }
 
 #[cfg(test)]

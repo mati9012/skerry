@@ -11,7 +11,7 @@ objc2-foundation = "0.3"
 
 [package]
 name = "skerry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Dynamic Island for the Mac, written in Rust"
 publish = false
@@ -25,10 +25,12 @@ objc2-core-audio = "0.3"
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
+objc2-event-kit = "0.3"
 objc2-io-kit = "0.3"
 objc2-quartz-core = "0.3"
 objc2-quick-look-thumbnailing = "0.3"
 objc2-service-management = "0.3"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 opt-level = 3

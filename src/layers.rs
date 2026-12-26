@@ -7,26 +7,28 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGPath};
-use objc2_foundation::{
-    NSArray, NSDictionary, NSNumber, NSString, NSValue, ns_string,
-};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CAFrameRateRange, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction,
-    kCAAlignmentCenter, kCAAnimationDiscrete, kCAAlignmentLeft, kCAAlignmentRight, kCACornerCurveContinuous,
-    kCAGravityResizeAspect, kCAGravityResizeAspectFill, kCAMediaTimingFunctionLinear,
-    kCATruncationEnd,
+    CABasicAnimation, CAFrameRateRange, CAKeyframeAnimation, CALayer, CAMediaTiming,
+    CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction,
+    kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight, kCAAnimationDiscrete,
+    kCACornerCurveContinuous, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
+    kCAMediaTimingFunctionLinear, kCATruncationEnd,
 };
 
 pub type Rgb = (f64, f64, f64);
 
+pub const BLACK: Rgb = (0.0, 0.0, 0.0);
 pub const WHITE: Rgb = (1.0, 1.0, 1.0);
 pub const GRAY: Rgb = (0.62, 0.62, 0.65);
 pub const GREEN: Rgb = (0.19, 0.82, 0.35);
 pub const YELLOW: Rgb = (1.0, 0.84, 0.04);
+pub const ORANGE: Rgb = (1.0, 0.58, 0.0);
 pub const RED: Rgb = (1.0, 0.27, 0.23);
 pub const PURPLE: Rgb = (0.55, 0.52, 1.0);
 pub const BLUE: Rgb = (0.04, 0.52, 1.0);
+
+const DETAIL: f64 = 2.6;
 
 #[derive(Clone, Copy)]
 pub struct Spring {
@@ -35,9 +37,21 @@ pub struct Spring {
     pub damping: f64,
 }
 
-pub const OPEN: Spring = Spring { mass: 1.0, stiffness: 260.0, damping: 22.0 };
-pub const CLOSE: Spring = Spring { mass: 1.0, stiffness: 320.0, damping: 32.0 };
-pub const SOFT: Spring = Spring { mass: 1.0, stiffness: 180.0, damping: 27.0 };
+pub const OPEN: Spring = Spring {
+    mass: 1.0,
+    stiffness: 260.0,
+    damping: 22.0,
+};
+pub const CLOSE: Spring = Spring {
+    mass: 1.0,
+    stiffness: 320.0,
+    damping: 32.0,
+};
+pub const SOFT: Spring = Spring {
+    mass: 1.0,
+    stiffness: 180.0,
+    damping: 27.0,
+};
 
 pub fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, -(y + height)), CGSize::new(width, height))
@@ -54,12 +68,6 @@ pub fn still(work: impl FnOnce()) {
     CATransaction::commit();
 }
 
-pub fn group() -> Retained<CALayer> {
-    let layer = CALayer::new();
-    layer.setAnchorPoint(CGPoint::new(0.5, 0.5));
-    layer
-}
-
 pub fn fill(frame: CGRect, tint: Rgb, alpha: f64, radius: f64) -> Retained<CALayer> {
     let layer = CALayer::new();
     layer.setFrame(frame);
@@ -72,7 +80,7 @@ pub fn fill(frame: CGRect, tint: Rgb, alpha: f64, radius: f64) -> Retained<CALay
 pub fn image(picture: &NSImage, frame: CGRect, radius: f64) -> Retained<CALayer> {
     let layer = CALayer::new();
     layer.setFrame(frame);
-    layer.setContentsScale(2.0);
+    layer.setContentsScale(DETAIL);
     unsafe {
         layer.setContents(Some(picture));
         layer.setContentsGravity(if radius > 0.0 {
@@ -107,8 +115,8 @@ pub fn symbol(name: &str, points: f64, tint: Rgb, center: (f64, f64)) -> Retaine
     let size = picture.size();
     layer.setBounds(CGRect::new(CGPoint::ZERO, size));
     layer.setPosition(CGPoint::new(center.0, -center.1));
-    layer.setContentsScale(2.0);
-    unsafe { layer.setContents(Some(&picture.layerContentsForContentsScale(2.0))) };
+    layer.setContentsScale(DETAIL);
+    unsafe { layer.setContents(Some(&picture.layerContentsForContentsScale(DETAIL))) };
     layer
 }
 
@@ -131,12 +139,18 @@ pub enum Weight {
     Regular,
     Medium,
     Semibold,
+    Code,
 }
 
 fn font(style: Type) -> Retained<NSFont> {
+    if matches!(style.weight, Weight::Code) {
+        return NSFont::monospacedSystemFontOfSize_weight(style.size, unsafe {
+            NSFontWeightRegular
+        });
+    }
     let weight: NSFontWeight = unsafe {
         match style.weight {
-            Weight::Regular => NSFontWeightRegular,
+            Weight::Regular | Weight::Code => NSFontWeightRegular,
             Weight::Medium => NSFontWeightMedium,
             Weight::Semibold => NSFontWeightSemibold,
         }
@@ -169,7 +183,7 @@ pub fn text(value: &str, style: Type, frame: CGRect, align: Align) -> Retained<C
     }
     layer.setFontSize(style.size);
     layer.setForegroundColor(Some(&color(style.tint, 1.0)));
-    layer.setContentsScale(2.0);
+    layer.setContentsScale(DETAIL);
     layer.setFrame(frame);
     layer
 }
@@ -178,7 +192,12 @@ pub fn set_text(layer: &CATextLayer, value: &str) {
     still(|| unsafe { layer.setString(Some(&NSString::from_str(value))) });
 }
 
-fn spring(key: &str, from: &AnyObject, to: &AnyObject, spring: Spring) -> Retained<CASpringAnimation> {
+fn spring(
+    key: &str,
+    from: &AnyObject,
+    to: &AnyObject,
+    spring: Spring,
+) -> Retained<CASpringAnimation> {
     let animation: Retained<CASpringAnimation> = unsafe {
         msg_send![CASpringAnimation::class(), animationWithKeyPath: &*NSString::from_str(key)]
     };
@@ -203,7 +222,12 @@ pub fn spring_number(layer: &CALayer, key: &str, delta: f64, tuning: Spring) {
     if delta.abs() < 1e-4 {
         return;
     }
-    let animation = spring(key, &NSNumber::new_f64(delta), &NSNumber::new_f64(0.0), tuning);
+    let animation = spring(
+        key,
+        &NSNumber::new_f64(delta),
+        &NSNumber::new_f64(0.0),
+        tuning,
+    );
     layer.addAnimation_forKey(&animation, None);
 }
 
@@ -214,11 +238,20 @@ pub fn spring_bounds(layer: &CALayer, to: CGRect, tuning: Spring) {
     }
     still(|| layer.setBounds(to));
     let origin = CGPoint::new(old.origin.x - to.origin.x, old.origin.y - to.origin.y);
-    let size = CGSize::new(old.size.width - to.size.width, old.size.height - to.size.height);
+    let size = CGSize::new(
+        old.size.width - to.size.width,
+        old.size.height - to.size.height,
+    );
     let zero = NSValue::new(CGPoint::ZERO);
-    layer.addAnimation_forKey(&spring("bounds.origin", &NSValue::new(origin), &zero, tuning), None);
+    layer.addAnimation_forKey(
+        &spring("bounds.origin", &NSValue::new(origin), &zero, tuning),
+        None,
+    );
     let zero = NSValue::new(CGSize::ZERO);
-    layer.addAnimation_forKey(&spring("bounds.size", &NSValue::new(size), &zero, tuning), None);
+    layer.addAnimation_forKey(
+        &spring("bounds.size", &NSValue::new(size), &zero, tuning),
+        None,
+    );
 }
 
 pub fn spring_position(layer: &CALayer, to: CGPoint, tuning: Spring) {
@@ -312,23 +345,43 @@ pub fn vanish(layer: Retained<CALayer>) {
 struct SendLayer(Retained<CALayer>);
 unsafe impl Send for SendLayer {}
 
-pub fn grow_width(layer: &CALayer, from: f64, to: f64, duration: f64) {
-    let animation = basic("bounds.size.width", from, to, duration);
-    unsafe {
-        animation.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
-            kCAMediaTimingFunctionLinear,
-        )));
-    }
+pub fn fade_in(layer: &CALayer) {
+    layer.addAnimation_forKey(&basic("opacity", 0.0, 1.0, 0.25), None);
+}
+
+pub fn bar(frame: CGRect, share: f64, tint: Rgb) -> Retained<CALayer> {
+    let radius = frame.size.height / 2.0;
+    let track = fill(frame, WHITE, 0.2, radius);
+    track.setMasksToBounds(true);
+    let width = frame.size.width * share.clamp(0.0, 1.0);
+    let level = fill(
+        CGRect::new(CGPoint::ZERO, CGSize::new(width, frame.size.height)),
+        tint,
+        0.95,
+        radius,
+    );
+    level.setAnchorPoint(CGPoint::ZERO);
+    level.setPosition(CGPoint::ZERO);
+    track.addSublayer(&level);
+    track
+}
+
+pub fn fill_up(bar: &CALayer, seconds: f64) {
+    let Some(level) = (unsafe { bar.sublayers() }).and_then(|layers| layers.firstObject()) else {
+        return;
+    };
+    let (from, to) = (level.bounds(), bar.bounds().size.width);
+    let animation = basic("bounds.size.width", from.size.width, to, seconds);
+    animation.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe {
+        kCAMediaTimingFunctionLinear
+    })));
     animation.setPreferredFrameRateRange(CAFrameRateRange {
         minimum: 1.0,
         maximum: 10.0,
         preferred: 5.0,
     });
-    let bounds = layer.bounds();
-    still(|| {
-        layer.setBounds(CGRect::new(bounds.origin, CGSize::new(to, bounds.size.height)));
-    });
-    layer.addAnimation_forKey(&animation, Some(ns_string!("grow")));
+    still(|| level.setBounds(CGRect::new(from.origin, CGSize::new(to, from.size.height))));
+    level.addAnimation_forKey(&animation, None);
 }
 
 const EQUALIZER_FPS: usize = 12;
@@ -342,7 +395,8 @@ fn bar_heights(index: usize, height: f64) -> Vec<Retained<NSNumber>> {
         .map(|frame| {
             let turn = std::f64::consts::TAU * frame as f64 / frames as f64;
             let phase = index as f64 * 1.3;
-            let wave = 0.5 + 0.25 * (turn * slow + phase).sin() + 0.25 * (turn * fast + phase * 2.0).sin();
+            let wave =
+                0.5 + 0.25 * (turn * slow + phase).sin() + 0.25 * (turn * fast + phase * 2.0).sin();
             NSNumber::new_f64(3.0 + (height * PEAKS[index] - 3.0) * wave)
         })
         .collect()
@@ -368,6 +422,7 @@ pub fn equalizer(center: (f64, f64), height: f64, tint: Rgb, playing: bool) -> R
             }
             animation.setDuration(4.0);
             animation.setRepeatCount(f32::INFINITY);
+            animation.setTimeOffset(crate::island::now() % 4.0);
             bar.addAnimation_forKey(&animation, None);
         }
         holder.addSublayer(&bar);
@@ -421,7 +476,12 @@ pub fn ear(radius: CGFloat, left: bool) -> Retained<CALayer> {
         objc2_core_graphics::CGMutablePath::move_to_point(Some(&path), m, corner, radius);
         objc2_core_graphics::CGMutablePath::add_line_to_point(Some(&path), m, far, radius);
         objc2_core_graphics::CGMutablePath::add_quad_curve_to_point(
-            Some(&path), m, corner, radius, corner, 0.0,
+            Some(&path),
+            m,
+            corner,
+            radius,
+            corner,
+            0.0,
         );
         objc2_core_graphics::CGMutablePath::close_subpath(Some(&path));
     }

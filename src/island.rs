@@ -1,290 +1,159 @@
-use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message};
+use objc2::{AnyThread, MainThreadMarker, Message};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSHapticFeedbackManager, NSHapticFeedbackPattern,
-    NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSImage, NSPanel,
-    NSRunningApplication, NSApplicationActivationOptions, NSScreen, NSSharingService,
-    NSSharingServiceNameSendViaAirDrop, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace, NSWorkspaceOpenConfiguration,
+    NSApplicationActivationOptions, NSHapticFeedbackManager, NSHapticFeedbackPattern,
+    NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSImage, NSRunningApplication,
+    NSSharingService, NSSharingServiceNameSendViaAirDrop, NSSound, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSString, NSURL};
-use objc2_quartz_core::{
-    CALayer, CATextLayer, kCACornerCurveContinuous, CACornerMask,
-};
+use objc2_core_foundation::CGSize;
+use objc2_foundation::{NSArray, NSError, NSString, NSURL, ns_string};
 use objc2_quick_look_thumbnailing::{
     QLThumbnailGenerationRequest, QLThumbnailGenerationRequestRepresentationTypes,
     QLThumbnailGenerator, QLThumbnailRepresentation,
 };
 
-use crate::layers::{
-    self, Align, BLUE, CLOSE, GRAY, GREEN, OPEN, PURPLE, RED, Rgb, Spring, Type, WHITE,
-    Weight, YELLOW, rect, still,
-};
+use crate::calendar::{self, Access, Meeting};
+use crate::layers::{self, BLUE, GRAY, GREEN, ORANGE, PURPLE, RED, Rgb, WHITE, YELLOW};
+use crate::lyrics::{self, Lines};
 use crate::media::{self, Media, Player};
+use crate::scenes::{Act, Hit, Painter, ROW, SHELF_WIDTH, TILE, clock};
+use crate::settings::{self, Key};
 use crate::shelf::Shelf;
+use crate::surface::{self, Surface, contains};
 use crate::system::{self, Call, Event, Focus, Power};
-use crate::view::{Backdrop, Sensor};
-use crate::{after, lock, t, with};
+use crate::update::Update;
+use crate::{after, claude, clips, net, post, t, with};
 
-const CANVAS: CGSize = CGSize { width: 760.0, height: 320.0 };
-const WIDTH: f64 = 440.0;
-const HALF: f64 = WIDTH / 2.0;
-const EAR: f64 = 6.0;
-const TILE: f64 = 76.0;
-const SHELF_LEFT: f64 = -100.0;
-const SHELF_WIDTH: f64 = 304.0;
 const NOTICE_SECONDS: f64 = 2.8;
+const LEVEL_SECONDS: f64 = 1.4;
+const ALARM_SECONDS: f64 = 12.0;
 const PAUSED_SECONDS: f64 = 8.0;
-
-const TITLE: Type = Type { size: 15.0, weight: Weight::Semibold, tint: WHITE };
-const BODY: Type = Type { size: 13.0, weight: Weight::Regular, tint: GRAY };
-const WING: Type = Type { size: 13.0, weight: Weight::Medium, tint: WHITE };
-const SMALL: Type = Type { size: 10.5, weight: Weight::Medium, tint: GRAY };
+const REMIND_BEFORE: f64 = 300.0;
+const MISCLICK_SECONDS: f64 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tab {
     Music,
     Call,
     Shelf,
+    Timer,
+    Calendar,
+    Clips,
+    Claude,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    Idle,
-    Music,
-    Call,
-    Notice(u32),
-    Open(Tab),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Act {
-    Open(Tab),
-    Command(i32),
-    Seek,
-    Player,
-    Mute,
-    CallApp,
-    Item(usize),
-    Remove(usize),
-    AirDrop,
-    Clear,
-    Menu,
-}
-
-#[derive(Clone)]
-pub struct Hit {
-    pub area: CGRect,
-    pub act: Act,
-    pub label: String,
-}
-
-enum Value {
+pub enum Value {
     None,
     Text(String, Rgb),
     Battery(f64, Rgb),
+    Level(f64),
 }
 
-struct Notice {
-    symbol: String,
-    tint: Rgb,
-    title: String,
-    value: Value,
+pub struct Notice {
+    pub symbol: String,
+    pub tint: Rgb,
+    pub title: String,
+    pub value: Value,
+    pub act: Option<Act>,
 }
 
-enum Clock {
-    Call(Retained<CATextLayer>),
-    Track(Retained<CATextLayer>, Retained<CATextLayer>),
+impl Notice {
+    fn new(symbol: &str, tint: Rgb, title: &str, value: Value) -> Notice {
+        Notice {
+            symbol: symbol.into(),
+            tint,
+            title: title.into(),
+            value,
+            act: None,
+        }
+    }
 }
 
-struct Scene {
-    kind: Kind,
-    size: CGSize,
-    radius: f64,
-    content: Retained<CALayer>,
-    hits: Vec<Hit>,
-    clock: Option<Clock>,
-    bubble: bool,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timer {
+    pub total: f64,
+    pub end: f64,
+    pub paused: Option<f64>,
+}
+
+impl Timer {
+    pub fn left(&self) -> f64 {
+        self.paused.unwrap_or_else(|| (self.end - now()).max(0.0))
+    }
+
+    fn toggle(&mut self) {
+        match self.paused.take() {
+            Some(left) => self.end = now() + left,
+            None => self.paused = Some((self.end - now()).max(0.0)),
+        }
+    }
 }
 
 pub struct Island {
-    display: Retained<NSPanel>,
-    sensor: Retained<NSPanel>,
-    view: Retained<Sensor>,
-    shell: Retained<CALayer>,
-    clip: Retained<CALayer>,
-    ears: [Retained<CALayer>; 2],
-    bubble: Retained<CALayer>,
-    glow: Retained<CALayer>,
-    scene: Scene,
-    notch: CGSize,
-    top: CGPoint,
+    surfaces: Vec<Surface>,
+    active: usize,
     player: Option<Player>,
-    media: Option<Media>,
+    pub media: Option<Media>,
     show_paused: bool,
-    call: Option<(Call, f64)>,
-    power: Power,
+    lyrics: Option<((String, String), Lines)>,
+    pub call: Option<(Call, f64)>,
+    pub power: Power,
     focus: Option<Focus>,
-    notice: Option<Notice>,
-    notice_id: u32,
+    pub notice: Option<Notice>,
+    pub notice_id: u32,
+    pub timer: Option<Timer>,
+    pub meetings: Vec<Meeting>,
+    pub clips: Vec<String>,
+    pub requests: Vec<claude::Request>,
+    asked_at: f64,
+    pub update: Option<Update>,
     open: Option<Tab>,
     hovering: bool,
-    dragging: bool,
+    pub dragging: bool,
     dragging_out: bool,
-    locked: bool,
-    shelf: Shelf,
-    scroll: f64,
+    pub locked: bool,
+    pub shelf: Shelf,
+    pub scroll: f64,
     swipe: Option<f64>,
-    hover_id: u32,
-    pause_id: u32,
-    clock_id: u32,
+    hover_round: u32,
+    pause_round: u32,
+    notice_round: u32,
+    clock_round: u32,
+    timer_round: u32,
+    remind_round: u32,
 }
 
-fn now() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
         .as_secs_f64()
-}
-
-fn clock(seconds: f64) -> String {
-    let seconds = seconds.max(0.0) as u64;
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
-}
-
-fn panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        CGRect::new(CGPoint::ZERO, CGSize::new(10.0, 10.0)),
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
-    unsafe { panel.setReleasedWhenClosed(false) };
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    panel.setHasShadow(false);
-    panel.setHidesOnDeactivate(false);
-    panel.setCanHide(false);
-    panel.setLevel(objc2_app_kit::NSMainMenuWindowLevel + 3);
-    panel.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::IgnoresCycle,
-    );
-    panel
-}
-
-fn geometry(mtm: MainThreadMarker) -> Option<(CGSize, CGPoint)> {
-    let screens = NSScreen::screens(mtm);
-    let notched = screens.iter().find(|screen| screen.safeAreaInsets().top > 0.0);
-    let screen = notched.or_else(|| screens.firstObject())?;
-    let frame = screen.frame();
-    let top = frame.origin.y + frame.size.height;
-    let (left, right) = (screen.auxiliaryTopLeftArea(), screen.auxiliaryTopRightArea());
-    if screen.safeAreaInsets().top > 0.0 && right.origin.x > left.origin.x {
-        let start = left.origin.x + left.size.width;
-        let size = CGSize::new(right.origin.x - start, screen.safeAreaInsets().top);
-        return Some((size, CGPoint::new(start + size.width / 2.0, top)));
-    }
-    Some((CGSize::new(150.0, 26.0), CGPoint::new(frame.origin.x + frame.size.width / 2.0, top)))
-}
-
-fn body_bounds(size: CGSize) -> CGRect {
-    CGRect::new(CGPoint::new(-size.width / 2.0, -size.height), size)
 }
 
 impl Island {
     pub fn new(mtm: MainThreadMarker) -> Island {
-        let (notch, top) = geometry(mtm).unwrap_or((CGSize::new(150.0, 26.0), CGPoint::ZERO));
-        let display = panel(mtm);
-        display.setIgnoresMouseEvents(true);
-        let backdrop = Backdrop::new(mtm);
-        let root = CALayer::new();
-        backdrop.setLayer(Some(&root));
-        backdrop.setWantsLayer(true);
-        display.setContentView(Some(&backdrop));
-
-        let sensor = panel(mtm);
-        sensor.setIgnoresMouseEvents(false);
-        sensor.setAcceptsMouseMovedEvents(true);
-        let view = Sensor::new(mtm);
-        sensor.setContentView(Some(&view));
-
-        let body = || {
-            let layer = CALayer::new();
-            layer.setAnchorPoint(CGPoint::new(0.5, 1.0));
-            layer.setBounds(body_bounds(notch));
-            layer.setPosition(CGPoint::new(CANVAS.width / 2.0, CANVAS.height));
-            layer.setBackgroundColor(Some(&layers::color((0.0, 0.0, 0.0), 1.0)));
-            layer.setCornerRadius(9.0);
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-            layer.setMaskedCorners(CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner);
-            layer
-        };
-        let (shell, clip) = (body(), body());
-        clip.setMasksToBounds(true);
-        shell.setShadowColor(Some(&layers::color((0.0, 0.0, 0.0), 1.0)));
-        shell.setShadowRadius(14.0);
-        shell.setShadowOffset(CGSize::new(0.0, -5.0));
-        let ears = [layers::ear(EAR, true), layers::ear(EAR, false)];
-        for (ear, side) in ears.iter().zip([-0.5, 0.5]) {
-            ear.setPosition(CGPoint::new(CANVAS.width / 2.0 + side * notch.width, CANVAS.height));
-        }
-        let bubble = CALayer::new();
-        bubble.setBackgroundColor(Some(&layers::color((0.0, 0.0, 0.0), 1.0)));
-        bubble.setOpacity(0.0);
-        let glow = layers::fill(rect(0.0, 0.0, 10.0, 10.0), WHITE, 0.14, 10.0);
-        glow.setOpacity(0.0);
-
-        still(|| {
-            root.addSublayer(&bubble);
-            root.addSublayer(&shell);
-            for ear in &ears {
-                root.addSublayer(ear);
-            }
-            root.addSublayer(&clip);
-            clip.addSublayer(&glow);
-        });
-
-        let island = Island {
-            display,
-            sensor,
-            view,
-            shell,
-            clip,
-            ears,
-            bubble,
-            glow,
-            scene: Scene {
-                kind: Kind::Idle,
-                size: notch,
-                radius: 9.0,
-                content: layers::group(),
-                hits: Vec::new(),
-                clock: None,
-                bubble: false,
-            },
-            notch,
-            top,
+        let mut island = Island {
+            surfaces: Vec::new(),
+            active: 0,
             player: None,
             media: None,
             show_paused: false,
+            lyrics: None,
             call: None,
             power: system::power().unwrap_or_default(),
             focus: None,
             notice: None,
             notice_id: 0,
+            timer: None,
+            meetings: calendar::upcoming(),
+            clips: Vec::new(),
+            requests: Vec::new(),
+            asked_at: 0.0,
+            update: None,
             open: None,
             hovering: false,
             dragging: false,
@@ -293,41 +162,45 @@ impl Island {
             shelf: Shelf::load(),
             scroll: 0.0,
             swipe: None,
-            hover_id: 0,
-            pause_id: 0,
-            clock_id: 0,
+            hover_round: 0,
+            pause_round: 0,
+            notice_round: 0,
+            clock_round: 0,
+            timer_round: 0,
+            remind_round: 0,
         };
-        island.place();
-        island.display.orderFrontRegardless();
-        island.sensor.orderFrontRegardless();
-        lock::raise(&[&island.display, &island.sensor]);
+        island.arrange(mtm);
+        island.remind();
         island
     }
 
-    fn place(&self) {
-        let origin = CGPoint::new(self.top.x - CANVAS.width / 2.0, self.top.y - CANVAS.height);
-        self.display.setFrame_display(CGRect::new(origin, CANVAS), true);
-    }
-
-    pub fn screens_changed(&mut self, mtm: MainThreadMarker) {
-        if let Some((notch, top)) = geometry(mtm)
-            && (notch, top) != (self.notch, self.top)
+    pub fn arrange(&mut self, mtm: MainThreadMarker) {
+        let places = surface::places(mtm, settings::on(Key::AllScreens));
+        if places
+            .iter()
+            .ne(self.surfaces.iter().map(|surface| &surface.place))
         {
-            (self.notch, self.top) = (notch, top);
-            self.place();
-            self.update();
+            self.surfaces = places
+                .into_iter()
+                .enumerate()
+                .map(|(index, place)| Surface::new(mtm, index, place))
+                .collect();
+            self.active = 0;
+            self.open = None;
+            self.hovering = false;
         }
+        self.refresh();
     }
 
     pub fn start_player(&mut self) {
         self.player = Player::start(
             |line| {
-                crate::post(move |ui| {
+                post(move |ui| {
                     let media = Media::parse(&line, ui.media.as_ref());
                     ui.media_changed(media);
                 });
             },
-            || crate::post(Island::start_player),
+            || post(Island::start_player),
         );
     }
 
@@ -337,23 +210,57 @@ impl Island {
         self.media = media;
         if playing {
             self.show_paused = true;
-            self.pause_id += 1;
+            self.pause_round += 1;
         } else if was_playing {
-            self.pause_id += 1;
-            let id = self.pause_id;
+            self.pause_round += 1;
+            let round = self.pause_round;
             after(PAUSED_SECONDS, move || {
                 with(|ui| {
-                    if ui.pause_id == id {
+                    if ui.pause_round == round {
                         ui.show_paused = false;
-                        ui.update();
+                        ui.refresh();
                     }
                 });
             });
         }
-        if self.open == Some(Tab::Music) && self.media.is_none() && self.call.is_some() {
-            self.open = Some(Tab::Call);
+        self.want_lyrics();
+        self.refresh();
+    }
+
+    fn want_lyrics(&mut self) {
+        let Some(media) = &self.media else {
+            return;
+        };
+        let song = media.song();
+        let known = self
+            .lyrics
+            .as_ref()
+            .is_some_and(|(known, _)| *known == song);
+        if self.open == Some(Tab::Music)
+            && settings::on(Key::Lyrics)
+            && !known
+            && media.duration > 1.0
+        {
+            lyrics::fetch(&media.title, &media.artist, media.duration);
+            self.lyrics = Some((song, Lines::new()));
         }
-        self.update();
+    }
+
+    pub fn lyrics_found(&mut self, song: (String, String), lines: Lines) {
+        if self
+            .lyrics
+            .as_ref()
+            .is_some_and(|(known, _)| *known == song)
+        {
+            self.lyrics = Some((song, lines));
+            self.refresh();
+        }
+    }
+
+    pub fn lines(&self) -> Option<&Lines> {
+        let (song, lines) = self.lyrics.as_ref()?;
+        let current = *song == self.media.as_ref()?.song();
+        (current && !lines.is_empty() && settings::on(Key::Lyrics)).then_some(lines)
     }
 
     pub fn event(&mut self, event: Event) {
@@ -363,656 +270,472 @@ impl Island {
                 if power.plugged != old.plugged {
                     self.notify(self.power_notice());
                 } else if !power.plugged
-                    && [20.0, 10.0, 5.0].iter().any(|&limit| old.percent > limit && power.percent <= limit)
+                    && [20.0, 10.0, 5.0]
+                        .iter()
+                        .any(|&limit| old.percent > limit && power.percent <= limit)
                 {
-                    self.notify(Notice {
-                        symbol: "battery.25percent".into(),
-                        tint: RED,
-                        title: t("Słaba bateria", "Low Battery").into(),
-                        value: Value::Battery(power.percent, RED),
-                    });
+                    let title = t("Słaba bateria", "Low Battery");
+                    self.notify(Notice::new(
+                        "battery.25percent",
+                        RED,
+                        title,
+                        Value::Battery(power.percent, RED),
+                    ));
                 } else if power != old && self.open.is_some() {
-                    self.update();
+                    self.refresh();
                 }
             }
             Event::LowPower(on) => {
                 let tint = if on { YELLOW } else { GRAY };
-                self.notify(Notice {
-                    symbol: "battery.50percent".into(),
+                let title = t("Niskie zużycie", "Low Power");
+                self.notify(Notice::new(
+                    "battery.50percent",
                     tint,
-                    title: t("Niskie zużycie", "Low Power").into(),
-                    value: Value::Text(state(on), tint),
-                });
+                    title,
+                    state(on, tint),
+                ));
             }
             Event::Focus(focus) => {
                 let on = focus.is_some();
                 let old = std::mem::replace(&mut self.focus, focus.clone());
                 if let Some(focus) = focus.or(old) {
                     let tint = if on { PURPLE } else { GRAY };
-                    self.notify(Notice {
-                        symbol: focus.symbol,
+                    self.notify(Notice::new(
+                        &focus.symbol,
                         tint,
-                        title: focus.name,
-                        value: Value::Text(state(on), tint),
-                    });
+                        &focus.name,
+                        state(on, tint),
+                    ));
                 }
             }
-            Event::Headphones(name) => self.notify(Notice {
-                symbol: if name.contains("AirPods") { "airpods" } else { "headphones" }.into(),
-                tint: WHITE,
-                title: name,
-                value: Value::Text(t("Połączono", "Connected").into(), GREEN),
-            }),
+            Event::Headphones(name) => {
+                let symbol = if name.contains("AirPods") {
+                    "airpods"
+                } else {
+                    "headphones"
+                };
+                let value = Value::Text(t("Połączono", "Connected").into(), GREEN);
+                self.notify(Notice::new(symbol, WHITE, &name, value));
+            }
             Event::Call(call) => {
                 self.call = call.map(|call| (call, now()));
                 if self.open == Some(Tab::Call) && self.call.is_none() {
                     self.open = Some(Tab::Music);
                 }
-                self.update();
+                self.refresh();
             }
             Event::Locked(locked) => {
                 self.locked = locked;
                 self.open = None;
                 self.hovering = false;
-                self.notify(Notice {
-                    symbol: if locked { "lock.fill" } else { "lock.open.fill" }.into(),
-                    tint: WHITE,
-                    title: String::new(),
-                    value: Value::None,
-                });
+                if locked {
+                    self.requests
+                        .drain(..)
+                        .for_each(|request| request.answer(None));
+                }
+                let symbol = if locked {
+                    "lock.fill"
+                } else {
+                    "lock.open.fill"
+                };
+                self.notify(Notice::new(symbol, WHITE, "", Value::None));
+            }
+            Event::Volume(level, silent) => {
+                if settings::on(Key::Levels) {
+                    let symbol = match level {
+                        _ if silent => "speaker.slash.fill",
+                        level if level < 0.34 => "speaker.wave.1.fill",
+                        level if level < 0.67 => "speaker.wave.2.fill",
+                        _ => "speaker.wave.3.fill",
+                    };
+                    let level = if silent { 0.0 } else { level };
+                    self.notify(Notice::new(
+                        symbol,
+                        WHITE,
+                        t("Głośność", "Volume"),
+                        Value::Level(level),
+                    ));
+                }
+            }
+            Event::Brightness(level) => {
+                self.notify(Notice::new(
+                    "sun.max.fill",
+                    WHITE,
+                    t("Jasność", "Brightness"),
+                    Value::Level(level),
+                ));
             }
         }
     }
 
     fn power_notice(&self) -> Notice {
-        let Power { percent, plugged, charging } = self.power;
+        let Power {
+            percent,
+            plugged,
+            charging,
+        } = self.power;
         if plugged {
-            Notice {
-                symbol: "bolt.fill".into(),
-                tint: GREEN,
-                title: if charging { t("Ładowanie", "Charging") } else { t("Podłączono", "Plugged In") }.into(),
-                value: Value::Battery(percent, GREEN),
-            }
+            let title = if charging {
+                t("Ładowanie", "Charging")
+            } else {
+                t("Podłączono", "Plugged In")
+            };
+            Notice::new("bolt.fill", GREEN, title, Value::Battery(percent, GREEN))
         } else {
-            Notice {
-                symbol: "powerplug.fill".into(),
-                tint: GRAY,
-                title: t("Odłączono", "Unplugged").into(),
-                value: Value::Battery(percent, if percent <= 20.0 { RED } else { WHITE }),
-            }
+            let tint = if percent <= 20.0 { RED } else { WHITE };
+            Notice::new(
+                "powerplug.fill",
+                GRAY,
+                t("Odłączono", "Unplugged"),
+                Value::Battery(percent, tint),
+            )
         }
     }
 
     fn notify(&mut self, notice: Notice) {
+        let sliding = matches!(notice.value, Value::Level(_));
+        let same = sliding
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|shown| shown.title == notice.title);
+        let seconds = match notice.act {
+            Some(Act::TimerStop) => ALARM_SECONDS,
+            _ if sliding => LEVEL_SECONDS,
+            _ => NOTICE_SECONDS,
+        };
         self.notice = Some(notice);
-        self.notice_id += 1;
-        let id = self.notice_id;
-        self.update();
-        after(NOTICE_SECONDS, move || {
+        if !same {
+            self.notice_id += 1;
+        }
+        self.notice_round += 1;
+        let round = self.notice_round;
+        self.refresh();
+        after(seconds, move || {
             with(|ui| {
-                if ui.notice_id == id {
+                if ui.notice_round == round {
                     ui.notice = None;
-                    ui.update();
+                    ui.refresh();
                 }
             });
         });
     }
 
-    fn visible_media(&self) -> Option<&Media> {
-        self.media.as_ref().filter(|media| media.playing || self.show_paused)
-    }
-
-    fn build(&self) -> Scene {
-        let kind = match (self.open, &self.notice, &self.call, self.visible_media()) {
-            (Some(tab), ..) => Kind::Open(tab),
-            (None, Some(_), ..) => Kind::Notice(self.notice_id),
-            (None, None, Some(_), _) => Kind::Call,
-            (None, None, None, Some(_)) => Kind::Music,
-            _ => Kind::Idle,
-        };
-        let side = self.notch.height + 8.0;
-        let mut scene = Scene {
-            kind,
-            size: CGSize::new(self.notch.width + 2.0 * side, self.notch.height),
-            radius: 11.0,
-            content: layers::group(),
-            hits: Vec::new(),
-            clock: None,
-            bubble: false,
-        };
-        let middle = self.notch.height / 2.0;
-        let wing = self.notch.width / 2.0 + side / 2.0 - 1.0;
-        match kind {
-            Kind::Idle => {
-                scene.size = self.notch;
-                scene.radius = 9.0;
-                scene.hits.push(self.whole(self.notch, self.default_tab()));
-            }
-            Kind::Music => {
-                if let Some(media) = self.visible_media() {
-                    let art = self.notch.height - 10.0;
-                    self.artwork(&scene.content, media, rect(-wing - art / 2.0, middle - art / 2.0, art, art), 6.0);
-                    scene.content.addSublayer(&layers::equalizer((wing, middle), art * 0.7, media.tint, media.playing));
-                }
-                scene.hits.push(self.whole(scene.size, Tab::Music));
-            }
-            Kind::Call => {
-                if let Some((_, since)) = &self.call {
-                    let width = side.max(50.0);
-                    scene.size.width = self.notch.width + 2.0 * width;
-                    let wing = self.notch.width / 2.0 + width / 2.0 - 1.0;
-                    scene.content.addSublayer(&layers::symbol("phone.fill", 14.0, GREEN, (-wing, middle)));
-                    let label = layers::text(
-                        &clock(now() - since),
-                        Type { tint: GREEN, ..WING },
-                        rect(wing - width / 2.0, middle - 8.0, width, 17.0),
-                        Align::Center,
-                    );
-                    scene.content.addSublayer(&label);
-                    scene.clock = Some(Clock::Call(label));
-                    scene.bubble = self.visible_media().is_some();
-                }
-                scene.hits.push(self.whole(scene.size, Tab::Call));
-            }
-            Kind::Notice(_) => {
-                if let Some(notice) = &self.notice {
-                    self.build_notice(&mut scene, notice);
-                }
-            }
-            Kind::Open(tab) => {
-                scene.size = CGSize::new(WIDTH, self.notch.height + 122.0);
-                scene.radius = 30.0;
-                self.build_header(&mut scene, tab);
-                match tab {
-                    Tab::Music => self.build_music(&mut scene),
-                    Tab::Call => self.build_call(&mut scene),
-                    Tab::Shelf => self.build_shelf(&mut scene),
-                }
-            }
+    pub fn update_found(&mut self, update: Option<Update>, asked: bool, reached: bool) {
+        let fresh = update.is_some() && update != self.update;
+        if reached {
+            self.update = update;
         }
-        scene
-    }
-
-    fn whole(&self, size: CGSize, tab: Tab) -> Hit {
-        Hit {
-            area: body_bounds(size),
-            act: Act::Open(tab),
-            label: t("Otwórz wyspę", "Open the island").into(),
+        if let Some(update) = self.update.as_ref().filter(|_| fresh || asked) {
+            let title = format!("Skerry {}", update.version);
+            let value = Value::Text(t("Pobierz", "Download").into(), BLUE);
+            let notice = Notice::new("arrow.down.to.line", BLUE, &title, value);
+            self.notify(Notice {
+                act: Some(Act::Download),
+                ..notice
+            });
+        } else if asked {
+            let (symbol, title) = if reached {
+                (
+                    "checkmark",
+                    t("Masz najnowszą wersję", "Skerry is up to date"),
+                )
+            } else {
+                (
+                    "wifi.slash",
+                    t("Nie udało się sprawdzić", "Could not check"),
+                )
+            };
+            self.notify(Notice::new(symbol, WHITE, title, Value::None));
         }
     }
 
-    fn default_tab(&self) -> Tab {
-        if self.call.is_some() && !self.locked {
-            Tab::Call
-        } else if self.media.is_some() || self.locked {
+    pub fn copied(&mut self, text: String) {
+        clips::remember(&mut self.clips, text);
+        if self.open == Some(Tab::Clips) {
+            self.refresh();
+        }
+    }
+
+    pub fn meetings_changed(&mut self) {
+        self.meetings = calendar::upcoming();
+        self.remind();
+        self.refresh();
+    }
+
+    fn remind(&mut self) {
+        self.remind_round += 1;
+        let round = self.remind_round;
+        let next = self
+            .meetings
+            .iter()
+            .map(|meeting| meeting.start)
+            .find(|start| start - REMIND_BEFORE > now());
+        let Some(start) = next else {
+            return;
+        };
+        after(start - REMIND_BEFORE - now(), move || {
+            with(|ui| {
+                if ui.remind_round != round {
+                    return;
+                }
+                ui.meetings_changed();
+                let due = ui
+                    .meetings
+                    .iter()
+                    .find(|meeting| meeting.start == start && start > now());
+                if let Some(meeting) = due {
+                    let minutes = ((start - now()) / 60.0).ceil();
+                    let value = Value::Text(format!("{} {minutes} min", t("za", "in")), ORANGE);
+                    let notice = Notice::new("calendar", ORANGE, &meeting.title, value);
+                    ui.notify(Notice {
+                        act: Some(Act::Open(Tab::Calendar)),
+                        ..notice
+                    });
+                }
+            });
+        });
+    }
+
+    pub fn claude_asks(&mut self, request: claude::Request) {
+        if self.locked {
+            return request.answer(None);
+        }
+        self.requests.push(request);
+        if self.requests.len() == 1 {
+            self.asked_at = now();
+            self.open = Some(Tab::Claude);
+        }
+        self.refresh();
+    }
+
+    pub fn claude_gone(&mut self, id: u64) {
+        let first = self.requests.first().map(|request| request.id);
+        self.requests.retain(|request| request.id != id);
+        if first == Some(id) {
+            self.next_request();
+        } else {
+            self.refresh();
+        }
+    }
+
+    fn next_request(&mut self) {
+        self.asked_at = now();
+        if self.requests.is_empty() && self.open == Some(Tab::Claude) {
+            self.open = None;
+        }
+        self.refresh();
+    }
+
+    fn run_timer(&mut self) {
+        self.timer_round += 1;
+        self.tick_timer(self.timer_round);
+        self.refresh();
+    }
+
+    fn tick_timer(&mut self, round: u32) {
+        let Some(timer) = self.timer.filter(|timer| timer.paused.is_none()) else {
+            return;
+        };
+        if timer.left() <= 0.0 {
+            self.timer = None;
+            if self.open == Some(Tab::Timer) {
+                self.open = None;
+            }
+            if let Some(sound) = NSSound::soundNamed(ns_string!("Glass")) {
+                sound.play();
+            }
+            let value = Value::Text(clock(timer.total), ORANGE);
+            let notice = Notice::new("timer", ORANGE, t("Koniec czasu", "Time's Up"), value);
+            return self.notify(Notice {
+                act: Some(Act::TimerStop),
+                ..notice
+            });
+        }
+        after(timer.left().min(1.0), move || {
+            with(|ui| {
+                if ui.timer_round == round {
+                    ui.tick_timer(round);
+                }
+            });
+        });
+    }
+
+    pub fn activities(&self) -> Vec<Tab> {
+        let music = self
+            .media
+            .as_ref()
+            .is_some_and(|media| media.playing || self.show_paused);
+        [
+            self.call.is_some().then_some(Tab::Call),
+            self.timer.is_some().then_some(Tab::Timer),
+            music.then_some(Tab::Music),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    pub fn default_tab(&self) -> Tab {
+        if self.locked {
+            return Tab::Music;
+        }
+        if !self.requests.is_empty() {
+            return Tab::Claude;
+        }
+        let quiet = if self.media.is_some() {
             Tab::Music
         } else {
             Tab::Shelf
-        }
-    }
-
-    fn artwork(&self, parent: &CALayer, media: &Media, frame: CGRect, radius: f64) {
-        if let Some(artwork) = &media.artwork {
-            parent.addSublayer(&layers::image(artwork, frame, radius));
-        } else {
-            let center = (
-                frame.origin.x + frame.size.width / 2.0,
-                -(frame.origin.y + frame.size.height / 2.0),
-            );
-            parent.addSublayer(&layers::fill(frame, WHITE, 0.14, radius));
-            parent.addSublayer(&layers::symbol("music.note", frame.size.width * 0.42, GRAY, center));
-        }
-    }
-
-    fn build_notice(&self, scene: &mut Scene, notice: &Notice) {
-        let middle = self.notch.height / 2.0;
-        let title = if notice.title.is_empty() { 0.0 } else { layers::measure(&notice.title, WING).min(170.0) + 8.0 };
-        let left = 14.0 + 18.0 + title + 8.0;
-        let percent = |value: f64| format!("{}%", value.round());
-        let right = match &notice.value {
-            Value::None => 0.0,
-            Value::Text(text, _) => layers::measure(text, WING) + 24.0,
-            Value::Battery(value, _) => layers::measure(&percent(*value), WING) + 60.0,
         };
-        let side = left.max(right);
-        let edge = self.notch.width / 2.0 + side;
-        scene.size.width = 2.0 * edge;
-        scene.content.addSublayer(&layers::symbol(&notice.symbol, 14.0, notice.tint, (-edge + 23.0, middle)));
-        if title > 0.0 {
-            scene.content.addSublayer(&layers::text(
-                &notice.title,
-                WING,
-                rect(-edge + 38.0, middle - 8.0, title, 17.0),
-                Align::Left,
-            ));
-        }
-        match &notice.value {
-            Value::None => {}
-            Value::Text(text, tint) => scene.content.addSublayer(&layers::text(
-                text,
-                Type { tint: *tint, ..WING },
-                rect(edge - side, middle - 8.0, side - 14.0, 17.0),
-                Align::Right,
-            )),
-            Value::Battery(value, tint) => {
-                scene.content.addSublayer(&layers::text(
-                    &percent(*value),
-                    Type { tint: *tint, ..WING },
-                    rect(edge - side, middle - 8.0, side - 46.0, 17.0),
-                    Align::Right,
-                ));
-                scene.content.addSublayer(&layers::battery((edge - 26.0, middle), *value, *tint, true));
-            }
-        }
-        scene.hits.push(self.whole(scene.size, self.default_tab()));
+        self.activities().first().copied().unwrap_or(quiet)
     }
 
-    fn button(&self, scene: &mut Scene, symbol: &str, points: f64, tint: Rgb, center: (f64, f64), reach: f64, act: Act, label: &str) {
-        scene.content.addSublayer(&layers::symbol(symbol, points, tint, center));
-        scene.hits.push(Hit {
-            area: rect(center.0 - reach, center.1 - reach, 2.0 * reach, 2.0 * reach),
-            act,
-            label: label.into(),
-        });
+    pub fn refresh(&mut self) {
+        let mut surfaces = std::mem::take(&mut self.surfaces);
+        for (index, surface) in surfaces.iter_mut().enumerate() {
+            let front = index == self.active;
+            let open = self.open.filter(|_| front);
+            let scene = Painter {
+                ui: self,
+                place: surface.place,
+                open,
+            }
+            .paint();
+            surface.show(scene, front && self.hovering && open.is_none());
+        }
+        self.surfaces = surfaces;
+        self.clock_round += 1;
+        if self
+            .surfaces
+            .iter()
+            .any(|surface| surface.scene.clock.is_some())
+        {
+            self.tick(self.clock_round);
+        }
+        self.follow_lyrics();
     }
 
-    fn build_header(&self, scene: &mut Scene, selected: Tab) {
-        if self.locked {
-            return;
-        }
-        let middle = self.notch.height / 2.0;
-        let mut x = -HALF + 28.0;
-        let tabs = [
-            (Tab::Music, "music.note", t("Muzyka", "Music")),
-            (Tab::Shelf, "tray.full.fill", t("Schowek", "Shelf")),
-            (Tab::Call, "phone.fill", t("Rozmowa", "Call")),
-        ];
-        for (tab, symbol, label) in tabs {
-            if tab == Tab::Call && self.call.is_none() {
-                continue;
+    fn tick(&self, round: u32) {
+        for surface in &self.surfaces {
+            if let Some((label, value)) = &surface.scene.clock {
+                layers::set_text(label, &value());
             }
-            if tab == selected {
-                scene.content.addSublayer(&layers::fill(rect(x - 15.0, middle - 11.0, 30.0, 22.0), WHITE, 0.16, 11.0));
-            }
-            let tint = if tab == selected { WHITE } else { GRAY };
-            self.button(scene, symbol, 12.0, tint, (x, middle), 14.0, Act::Open(tab), label);
-            x += 33.0;
-        }
-        let tint = match self.power {
-            Power { plugged: true, .. } => GREEN,
-            Power { percent, .. } if percent <= 20.0 => RED,
-            _ if system::low_power() => YELLOW,
-            _ => WHITE,
-        };
-        scene.content.addSublayer(&layers::battery((HALF - 62.0, middle), self.power.percent, tint, false));
-        self.button(scene, "gearshape.fill", 12.0, GRAY, (HALF - 26.0, middle), 14.0, Act::Menu, t("Ustawienia", "Settings"));
-        if selected == Tab::Shelf && !self.shelf.items.is_empty() {
-            self.button(scene, "trash.fill", 11.0, GRAY, (HALF - 98.0, middle), 13.0, Act::Clear, t("Wyczyść schowek", "Clear the shelf"));
-        }
-    }
-
-    fn build_music(&self, scene: &mut Scene) {
-        let top = self.notch.height + 8.0;
-        let Some(media) = &self.media else {
-            scene.content.addSublayer(&layers::symbol("music.note", 26.0, GRAY, (0.0, top + 34.0)));
-            scene.content.addSublayer(&layers::text(
-                t("Nic teraz nie gra", "Nothing is playing"),
-                BODY,
-                rect(-HALF, top + 60.0, WIDTH, 18.0),
-                Align::Center,
-            ));
-            return;
-        };
-        let frame = rect(-HALF + 18.0, top, 96.0, 96.0);
-        self.artwork(&scene.content, media, frame, 14.0);
-        if !self.locked {
-            scene.hits.push(Hit { area: frame, act: Act::Player, label: t("Otwórz odtwarzacz", "Open the player").into() });
-        }
-        let left = -HALF + 130.0;
-        let right = HALF - 20.0;
-        scene.content.addSublayer(&layers::text(&media.title, TITLE, rect(left, top + 1.0, right - left - 34.0, 20.0), Align::Left));
-        scene.content.addSublayer(&layers::text(&media.artist, BODY, rect(left, top + 20.0, right - left - 34.0, 18.0), Align::Left));
-        scene.content.addSublayer(&layers::equalizer((right - 10.0, top + 18.0), 20.0, media.tint, media.playing));
-
-        if (1.0..86_400.0).contains(&media.duration) {
-            let position = media.position();
-            let bar = (left + 38.0, right - 38.0);
-            let width = bar.1 - bar.0;
-            let y = top + 49.0;
-            let track = layers::fill(rect(bar.0, y, width, 5.0), WHITE, 0.2, 2.5);
-            let level = layers::fill(rect(0.0, 0.0, 0.0, 5.0), WHITE, 0.95, 2.5);
-            level.setAnchorPoint(CGPoint::new(0.0, 0.0));
-            level.setPosition(CGPoint::ZERO);
-            level.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(width * position / media.duration, 5.0)));
-            if media.playing {
-                layers::grow_width(&level, width * position / media.duration, width, media.duration - position);
-            }
-            track.addSublayer(&level);
-            track.setMasksToBounds(true);
-            scene.content.addSublayer(&track);
-            let start = layers::text(&clock(position), SMALL, rect(left, y - 4.5, 34.0, 14.0), Align::Left);
-            let end = layers::text(&clock(media.duration), SMALL, rect(right - 34.0, y - 4.5, 34.0, 14.0), Align::Right);
-            scene.content.addSublayer(&start);
-            scene.content.addSublayer(&end);
-            scene.hits.push(Hit { area: rect(bar.0, y - 7.0, width, 19.0), act: Act::Seek, label: t("Przewiń", "Seek").into() });
-            if media.playing {
-                scene.clock = Some(Clock::Track(start, end));
-            }
-        }
-        let center = (left + right) / 2.0;
-        let y = top + 80.0;
-        self.button(scene, "backward.fill", 17.0, WHITE, (center - 58.0, y), 17.0, Act::Command(media::PREVIOUS), t("Poprzedni", "Previous"));
-        let (symbol, label) = if media.playing { ("pause.fill", t("Pauza", "Pause")) } else { ("play.fill", t("Odtwórz", "Play")) };
-        self.button(scene, symbol, 24.0, WHITE, (center, y), 19.0, Act::Command(media::TOGGLE), label);
-        self.button(scene, "forward.fill", 17.0, WHITE, (center + 58.0, y), 17.0, Act::Command(media::NEXT), t("Następny", "Next"));
-    }
-
-    fn build_call(&self, scene: &mut Scene) {
-        let Some((call, since)) = &self.call else {
-            return;
-        };
-        let top = self.notch.height + 24.0;
-        let frame = rect(-HALF + 24.0, top, 60.0, 60.0);
-        match NSRunningApplication::runningApplicationWithProcessIdentifier(call.pid).and_then(|app| app.icon()) {
-            Some(icon) => scene.content.addSublayer(&layers::image(&icon, frame, 0.0)),
-            None => {
-                scene.content.addSublayer(&layers::fill(frame, GREEN, 1.0, 14.0));
-                scene.content.addSublayer(&layers::symbol("phone.fill", 26.0, WHITE, (-HALF + 54.0, top + 30.0)));
-            }
-        }
-        scene.content.addSublayer(&layers::text(&call.name, TITLE, rect(-HALF + 98.0, top + 9.0, 170.0, 20.0), Align::Left));
-        let label = layers::text(&clock(now() - since), Type { tint: GREEN, ..BODY }, rect(-HALF + 98.0, top + 30.0, 170.0, 18.0), Align::Left);
-        scene.content.addSublayer(&label);
-        scene.clock = Some(Clock::Call(label));
-        let y = top + 30.0;
-        if let Some(muted) = system::muted() {
-            let x = HALF - 104.0;
-            let (tint, alpha) = if muted { (RED, 1.0) } else { (WHITE, 0.16) };
-            scene.content.addSublayer(&layers::fill(rect(x - 23.0, y - 23.0, 46.0, 46.0), tint, alpha, 23.0));
-            let (symbol, label) = if muted {
-                ("mic.slash.fill", t("Włącz mikrofon", "Unmute the microphone"))
-            } else {
-                ("mic.fill", t("Wycisz mikrofon", "Mute the microphone"))
-            };
-            self.button(scene, symbol, 18.0, WHITE, (x, y), 23.0, Act::Mute, label);
-        }
-        let x = HALF - 47.0;
-        scene.content.addSublayer(&layers::fill(rect(x - 23.0, y - 23.0, 46.0, 46.0), GREEN, 1.0, 23.0));
-        self.button(scene, "arrow.up.forward", 18.0, WHITE, (x, y), 23.0, Act::CallApp, t("Otwórz aplikację", "Open the app"));
-    }
-
-    fn airdrop_area(&self) -> CGRect {
-        rect(-HALF + 18.0, self.notch.height + 8.0, 90.0, 96.0)
-    }
-
-    fn build_shelf(&self, scene: &mut Scene) {
-        let top = self.notch.height + 8.0;
-        let zone = self.airdrop_area();
-        let center = zone.origin.x + zone.size.width / 2.0;
-        scene.content.addSublayer(&layers::dashed(zone, 16.0, BLUE, 0.8));
-        scene.content.addSublayer(&layers::symbol("airplay.audio", 24.0, BLUE, (center, top + 40.0)));
-        scene.content.addSublayer(&layers::text("AirDrop", Type { tint: BLUE, ..SMALL }, rect(zone.origin.x, top + 66.0, zone.size.width, 14.0), Align::Center));
-        scene.hits.push(Hit { area: zone, act: Act::AirDrop, label: t("Wyślij wszystko przez AirDrop", "Send everything with AirDrop").into() });
-
-        let frame = rect(SHELF_LEFT, top, SHELF_WIDTH, 96.0);
-        if self.shelf.items.is_empty() {
-            scene.content.addSublayer(&layers::dashed(frame, 16.0, WHITE, if self.dragging { 0.8 } else { 0.35 }));
-            scene.content.addSublayer(&layers::symbol("tray.and.arrow.down.fill", 22.0, GRAY, (SHELF_LEFT + SHELF_WIDTH / 2.0, top + 38.0)));
-            scene.content.addSublayer(&layers::text(t("Upuść tu pliki", "Drop files here"), BODY, rect(SHELF_LEFT, top + 60.0, SHELF_WIDTH, 18.0), Align::Center));
-            return;
-        }
-        let list = layers::fill(frame, WHITE, if self.dragging { 0.16 } else { 0.07 }, 16.0);
-        list.setMasksToBounds(true);
-        scene.content.addSublayer(&list);
-        for (index, item) in self.shelf.items.iter().enumerate() {
-            let x = index as f64 * TILE - self.scroll;
-            if x < -TILE || x > SHELF_WIDTH {
-                continue;
-            }
-            let icon = CGRect::new(CGPoint::new(x + 14.0, 35.0), CGSize::new(48.0, 48.0));
-            list.addSublayer(&layers::image(&item.icon, icon, 0.0));
-            list.addSublayer(&layers::text(
-                &item.name(),
-                Type { tint: WHITE, ..SMALL },
-                CGRect::new(CGPoint::new(x + 4.0, 13.0), CGSize::new(TILE - 8.0, 14.0)),
-                Align::Center,
-            ));
-            let visible = |left: f64, right: f64| {
-                let (left, right) = (left.max(0.0), right.min(SHELF_WIDTH));
-                (right - left > 8.0).then(|| (SHELF_LEFT + left, right - left))
-            };
-            if let Some((x, width)) = visible(x, x + TILE) {
-                scene.hits.push(Hit { area: rect(x, top, width, 96.0), act: Act::Item(index), label: item.name() });
-            }
-            if let Some((left, width)) = visible(x + 54.0, x + 74.0) {
-                let badge = CGRect::new(CGPoint::new(x + 56.0, 72.0), CGSize::new(16.0, 16.0));
-                list.addSublayer(&layers::fill(badge, (0.3, 0.3, 0.32), 1.0, 8.0));
-                list.addSublayer(&layers::symbol("xmark", 7.5, WHITE, (x + 64.0, -80.0)));
-                scene.hits.push(Hit {
-                    area: rect(left, top + 6.0, width, 20.0),
-                    act: Act::Remove(index),
-                    label: format!("{} {}", t("Usuń ze schowka", "Remove from the shelf"), item.name()),
-                });
-            }
-        }
-    }
-
-    pub fn update(&mut self) {
-        let mut scene = self.build();
-        let changed = scene.kind != self.scene.kind;
-        let opening = scene.size.height > self.scene.size.height || scene.size.width > self.scene.size.width;
-        let tuning = if opening { OPEN } else { CLOSE };
-        if self.hovering && self.open.is_none() {
-            scene.size.width += 10.0;
-            scene.size.height += 4.0;
-        }
-        scene.content.setPosition(CGPoint::new(0.0, 0.0));
-        let old = std::mem::replace(&mut self.scene, scene);
-        still(|| self.clip.addSublayer(&self.scene.content));
-        if changed {
-            layers::vanish(old.content);
-            layers::appear(&self.scene.content);
-            layers::fade(&self.glow, 0.0, 0.1);
-        } else {
-            still(|| old.content.removeFromSuperlayer());
-        }
-        self.shape(tuning);
-        self.update_bubble(old.bubble);
-        self.place_sensor();
-        self.view.set_hits(&self.scene.hits, self.top);
-        self.clock_id += 1;
-        if self.scene.clock.is_some() {
-            self.tick(self.clock_id);
-        }
-    }
-
-    fn shape(&self, tuning: Spring) {
-        let Scene { size, radius, .. } = self.scene;
-        for layer in [&self.shell, &self.clip] {
-            layers::spring_bounds(layer, body_bounds(size), tuning);
-            layers::spring_radius(layer, radius, tuning);
-        }
-        for (ear, side) in self.ears.iter().zip([-0.5, 0.5]) {
-            layers::spring_position(ear, CGPoint::new(CANVAS.width / 2.0 + side * size.width, CANVAS.height), tuning);
-        }
-        let shadow = if self.open.is_some() { 0.55 } else { 0.0 };
-        if self.shell.shadowOpacity() != shadow {
-            still(|| self.shell.setShadowOpacity(shadow));
-        }
-    }
-
-    fn bubble_area(&self) -> CGRect {
-        let size = self.notch.height - 2.0;
-        rect(self.scene.size.width / 2.0 + 12.0, 1.0, size, size)
-    }
-
-    fn update_bubble(&mut self, was_visible: bool) {
-        let visible = self.scene.bubble;
-        let area = self.bubble_area();
-        let size = area.size.width;
-        let shown = CGPoint::new(CANVAS.width / 2.0 + area.origin.x + size / 2.0, CANVAS.height + area.origin.y + size / 2.0);
-        let hidden = CGPoint::new(CANVAS.width / 2.0 + self.notch.width / 2.0 - size, shown.y);
-        still(|| {
-            self.bubble.setBounds(CGRect::new(CGPoint::ZERO, area.size));
-            self.bubble.setCornerRadius(size / 2.0);
-            if !was_visible {
-                self.bubble.setPosition(hidden);
-            }
-            if visible {
-                unsafe { self.bubble.setSublayers(None) };
-                if let Some(media) = self.visible_media() {
-                    let art = CGRect::new(CGPoint::new(4.0, 4.0), CGSize::new(size - 8.0, size - 8.0));
-                    self.artwork(&self.bubble, media, art, (size - 8.0) / 2.0);
-                }
-            }
-        });
-        if visible {
-            self.scene.hits.push(Hit { area, act: Act::Open(Tab::Music), label: t("Muzyka", "Music").into() });
-        }
-        if visible != was_visible {
-            layers::fade(&self.bubble, if visible { 1.0 } else { 0.0 }, 0.2);
-        }
-        layers::spring_position(&self.bubble, if visible { shown } else { hidden }, OPEN);
-    }
-
-    fn place_sensor(&self) {
-        let CGSize { width, height } = self.scene.size;
-        let extra = if self.scene.bubble { self.bubble_area().size.width + 14.0 } else { 0.0 };
-        let frame = CGRect::new(
-            CGPoint::new(self.top.x - width / 2.0, self.top.y - height),
-            CGSize::new(width + extra, height + 1.0),
-        );
-        if self.sensor.frame() != frame {
-            self.sensor.setFrame_display(frame, false);
-        }
-    }
-
-    fn tick(&self, id: u32) {
-        match &self.scene.clock {
-            Some(Clock::Call(label)) => {
-                if let Some((_, since)) = &self.call {
-                    layers::set_text(label, &clock(now() - since));
-                }
-            }
-            Some(Clock::Track(start, end)) => {
-                if let Some(media) = &self.media {
-                    layers::set_text(start, &clock(media.position()));
-                    layers::set_text(end, &clock(media.duration));
-                }
-            }
-            None => return,
         }
         after(1.0, move || {
             with(|ui| {
-                if ui.clock_id == id {
-                    ui.tick(id);
+                if ui.clock_round == round {
+                    ui.tick(round);
                 }
             });
         });
     }
 
-    fn point(&self) -> CGPoint {
-        let mouse = NSEvent::mouseLocation();
-        CGPoint::new(mouse.x - self.top.x, mouse.y - self.top.y)
+    fn follow_lyrics(&self) {
+        let (Some(Tab::Music), Some(media), Some(lines)) = (self.open, &self.media, self.lines())
+        else {
+            return;
+        };
+        let position = media.position();
+        let Some((next, _)) = lyrics::around(lines, position).1.filter(|_| media.playing) else {
+            return;
+        };
+        let round = self.clock_round;
+        after(next - position + 0.02, move || {
+            with(|ui| {
+                if ui.clock_round == round {
+                    ui.refresh();
+                }
+            });
+        });
     }
 
-    fn hit(&self) -> Option<&Hit> {
-        let point = self.point();
-        self.scene.hits.iter().rev().find(|hit| contains(hit.area, point))
+    fn front(&self) -> Option<&Surface> {
+        self.surfaces.get(self.active)
     }
 
-    pub fn locked(&self) -> bool {
-        self.locked
+    fn hit(&self) -> Option<Hit> {
+        self.front()?.hit().cloned()
     }
 
-    pub fn inside(&self) -> bool {
-        contains(self.sensor.frame(), NSEvent::mouseLocation())
+    fn inside(&self) -> bool {
+        self.front().is_some_and(Surface::inside)
     }
 
-    pub fn mouse_entered(&mut self) {
-        if self.hovering || self.dragging_out {
+    pub fn mouse_entered(&mut self, index: usize) {
+        if self.dragging_out || (self.hovering && self.active == index) {
             return;
         }
+        if self.active != index {
+            self.active = index;
+            if self.open != Some(Tab::Claude) {
+                self.open = None;
+            }
+        }
         self.hovering = true;
-        self.hover_id += 1;
-        let id = self.hover_id;
+        self.hover_round += 1;
         if self.open.is_some() {
             return;
         }
-        NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(
-            NSHapticFeedbackPattern::Alignment,
-            NSHapticFeedbackPerformanceTime::Now,
-        );
-        self.update();
+        if settings::on(Key::Haptics) {
+            NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(
+                NSHapticFeedbackPattern::Alignment,
+                NSHapticFeedbackPerformanceTime::Now,
+            );
+        }
+        self.refresh();
+        if !settings::on(Key::Hover) {
+            return;
+        }
+        let round = self.hover_round;
         after(0.28, move || {
             with(|ui| {
-                if ui.hover_id == id && ui.hovering && ui.open.is_none() && ui.inside() {
+                if ui.hover_round == round && ui.hovering && ui.open.is_none() && ui.inside() {
                     ui.open(ui.default_tab());
                 }
             });
         });
     }
 
-    pub fn mouse_exited(&mut self) {
-        if self.inside() {
-            return;
+    pub fn mouse_exited(&mut self, index: usize) {
+        if index == self.active && !self.inside() {
+            self.leave();
         }
-        self.leave();
     }
 
     fn leave(&mut self) {
         self.hovering = false;
         self.dragging = false;
-        self.hover_id += 1;
-        let id = self.hover_id;
-        layers::fade(&self.glow, 0.0, 0.15);
+        self.hover_round += 1;
+        let round = self.hover_round;
+        if let Some(surface) = self.front() {
+            surface.dim();
+        }
         if self.open.is_none() {
-            self.update();
-            return;
+            return self.refresh();
         }
         after(0.25, move || {
             with(|ui| {
-                if ui.hover_id == id && !ui.inside() {
+                if ui.hover_round == round && !ui.inside() && ui.open != Some(Tab::Claude) {
                     ui.open = None;
-                    ui.update();
+                    ui.refresh();
                 }
             });
         });
     }
 
-    pub fn mouse_moved(&mut self) {
-        if self.open.is_none() {
-            return;
-        }
-        match self.hit().cloned() {
-            Some(hit) => {
-                let round = !matches!(hit.act, Act::Item(_) | Act::AirDrop | Act::Player | Act::Seek);
-                if matches!(hit.act, Act::Seek | Act::Player) {
-                    layers::fade(&self.glow, 0.0, 0.1);
-                    return;
-                }
-                let radius = if round { hit.area.size.width / 2.0 } else { 16.0 };
-                still(|| {
-                    self.glow.setFrame(hit.area);
-                    self.glow.setCornerRadius(radius);
-                });
-                if self.glow.opacity() == 0.0 {
-                    layers::fade(&self.glow, 1.0, 0.12);
-                }
-            }
-            None if self.glow.opacity() > 0.0 => layers::fade(&self.glow, 0.0, 0.15),
-            None => {}
+    pub fn mouse_moved(&self) {
+        if let Some(surface) = self.front().filter(|_| self.open.is_some()) {
+            surface.light();
         }
     }
 
     pub fn pressed_item(&self) -> Option<(Retained<NSURL>, Retained<NSImage>)> {
-        match self.hit()?.act {
-            Act::Item(index) => {
-                let item = self.shelf.items.get(index)?;
-                Some((item.url.clone(), item.icon.clone()))
-            }
-            _ => None,
-        }
+        let Act::Item(index) = self.hit()?.act else {
+            return None;
+        };
+        let item = self.shelf.items.get(index)?;
+        Some((item.url.clone(), item.icon.clone()))
     }
 
     pub fn drag_out(&mut self, active: bool) {
@@ -1023,9 +746,9 @@ impl Island {
     }
 
     pub fn click(&mut self) -> Option<Act> {
-        let hit = self.hit()?.clone();
-        if self.open.is_some() {
-            layers::spring_number(&self.glow, "transform.scale", -0.18, OPEN);
+        let hit = self.hit()?;
+        if let Some(surface) = self.front().filter(|_| self.open.is_some()) {
+            surface.squeeze();
         }
         self.perform(hit.act)
     }
@@ -1033,31 +756,55 @@ impl Island {
     pub fn perform(&mut self, act: Act) -> Option<Act> {
         match act {
             Act::Open(tab) => self.open(tab),
-            Act::Command(command) => {
-                if let Some(player) = &mut self.player {
-                    player.send(command);
-                }
+            Act::Command(command) => self.player.as_mut()?.send(&format!("send {command}")),
+            Act::Shuffle => {
+                let mode = if self.media.as_ref()?.shuffle? > 1 {
+                    1
+                } else {
+                    3
+                };
+                self.player.as_mut()?.send(&format!("shuffle {mode}"));
+            }
+            Act::Repeat => {
+                let mode = match self.media.as_ref()?.repeat? {
+                    media::REPEAT_ONE => 1,
+                    3 => media::REPEAT_ONE,
+                    _ => 3,
+                };
+                self.player.as_mut()?.send(&format!("repeat {mode}"));
             }
             Act::Seek => {
-                let area = self.scene.hits.iter().find(|hit| hit.act == Act::Seek)?.area;
-                let share = ((self.point().x - area.origin.x) / area.size.width).clamp(0.0, 1.0);
+                let surface = self.surfaces.get(self.active)?;
+                let area = surface
+                    .scene
+                    .hits
+                    .iter()
+                    .find(|hit| hit.act == Act::Seek)?
+                    .area;
+                let share = ((surface.point().x - area.origin.x) / area.size.width).clamp(0.0, 1.0);
                 let media = self.media.as_mut()?;
                 media.elapsed = share * media.duration;
                 media.timestamp = now();
-                let seconds = media.elapsed;
-                self.player.as_mut()?.seek(seconds);
-                self.update();
+                self.player
+                    .as_mut()?
+                    .send(&format!("seek {}", media.elapsed));
+                self.refresh();
             }
             Act::Mute => {
                 system::toggle_mute();
-                self.update();
+                self.refresh();
             }
             _ if self.locked => {}
             Act::Player => {
                 let bundle = NSString::from_str(&self.media.as_ref()?.app);
                 let workspace = NSWorkspace::sharedWorkspace();
                 let url = workspace.URLForApplicationWithBundleIdentifier(&bundle)?;
-                workspace.openApplicationAtURL_configuration_completionHandler(&url, &NSWorkspaceOpenConfiguration::configuration(), None);
+                let configuration = NSWorkspaceOpenConfiguration::configuration();
+                workspace.openApplicationAtURL_configuration_completionHandler(
+                    &url,
+                    &configuration,
+                    None,
+                );
             }
             Act::CallApp => {
                 let pid = self.call.as_ref()?.0.pid;
@@ -1072,13 +819,64 @@ impl Island {
                 self.scroll_by(0.0);
             }
             Act::Clear => {
-                self.shelf.clear();
+                match self.open {
+                    Some(Tab::Clips) => self.clips.clear(),
+                    _ => self.shelf.clear(),
+                }
                 self.scroll_by(0.0);
             }
             Act::AirDrop => {
-                let urls: Vec<_> = self.shelf.items.iter().map(|item| item.url.clone()).collect();
+                let urls: Vec<_> = self
+                    .shelf
+                    .items
+                    .iter()
+                    .map(|item| item.url.clone())
+                    .collect();
                 airdrop(&urls);
             }
+            Act::Clip(index) => {
+                let text = self.clips.get(index)?.clone();
+                clips::copy(&text);
+                clips::remember(&mut self.clips, text);
+                self.scroll = 0.0;
+                self.refresh();
+            }
+            Act::Minutes(minutes) => {
+                settings::set_timer_minutes(minutes);
+                self.refresh();
+            }
+            Act::TimerStart => {
+                let total = f64::from(settings::timer_minutes()) * 60.0;
+                self.timer = Some(Timer {
+                    total,
+                    end: now() + total,
+                    paused: None,
+                });
+                self.run_timer();
+            }
+            Act::TimerPause => {
+                self.timer.as_mut()?.toggle();
+                self.run_timer();
+            }
+            Act::TimerStop => {
+                self.timer = None;
+                self.notice = None;
+                self.run_timer();
+            }
+            Act::CalendarAccess => match calendar::access() {
+                Access::Unasked => calendar::ask(),
+                _ => net::open(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+                ),
+            },
+            Act::Join(index) => net::open(self.meetings.get(index)?.link.as_ref()?),
+            Act::Claude(answer) => {
+                if now() - self.asked_at > MISCLICK_SECONDS && !self.requests.is_empty() {
+                    self.requests.remove(0).answer(answer);
+                    self.next_request();
+                }
+            }
+            Act::Download => net::open(&self.update.as_ref()?.url),
             Act::Menu => return Some(Act::Menu),
         }
         None
@@ -1089,13 +887,21 @@ impl Island {
         if self.open == Some(tab) {
             return;
         }
-        if tab == Tab::Shelf {
-            self.shelf.reload();
-            self.scroll = 0.0;
-            self.request_previews();
-        }
+        self.scroll = 0.0;
         self.open = Some(tab);
-        self.update();
+        match tab {
+            Tab::Shelf => {
+                self.shelf.reload();
+                self.request_previews();
+            }
+            Tab::Music => self.want_lyrics(),
+            Tab::Calendar => {
+                self.meetings = calendar::upcoming();
+                self.remind();
+            }
+            _ => {}
+        }
+        self.refresh();
     }
 
     fn request_previews(&mut self) {
@@ -1104,30 +910,34 @@ impl Island {
                 continue;
             }
             let path = item.path.clone();
-            let done = RcBlock::new(move |preview: *mut QLThumbnailRepresentation, _: *mut objc2_foundation::NSError| {
-                let Some(preview) = (unsafe { preview.as_ref() }) else {
-                    return;
-                };
-                let image = Picture(unsafe { preview.NSImage() });
-                let path = path.clone();
-                crate::post(move |ui| {
-                    let image = image;
-                    if let Some(item) = ui.shelf.items.iter_mut().find(|item| item.path == path) {
-                        item.icon = image.0;
-                    }
-                    if ui.open == Some(Tab::Shelf) {
-                        ui.update();
-                    }
-                });
-            });
+            let done = RcBlock::new(
+                move |preview: *mut QLThumbnailRepresentation, _: *mut NSError| {
+                    let Some(preview) = (unsafe { preview.as_ref() }) else {
+                        return;
+                    };
+                    let image = Picture(unsafe { preview.NSImage() });
+                    let path = path.clone();
+                    post(move |ui| {
+                        let image = image;
+                        if let Some(item) = ui.shelf.items.iter_mut().find(|item| item.path == path)
+                        {
+                            item.icon = image.0;
+                        }
+                        if ui.open == Some(Tab::Shelf) {
+                            ui.refresh();
+                        }
+                    });
+                },
+            );
             unsafe {
-                let request = QLThumbnailGenerationRequest::initWithFileAtURL_size_scale_representationTypes(
-                    QLThumbnailGenerationRequest::alloc(),
-                    &item.url,
-                    CGSize::new(48.0, 48.0),
-                    2.0,
-                    QLThumbnailGenerationRequestRepresentationTypes::Thumbnail,
-                );
+                let request =
+                    QLThumbnailGenerationRequest::initWithFileAtURL_size_scale_representationTypes(
+                        QLThumbnailGenerationRequest::alloc(),
+                        &item.url,
+                        CGSize::new(48.0, 48.0),
+                        2.0,
+                        QLThumbnailGenerationRequestRepresentationTypes::Thumbnail,
+                    );
                 QLThumbnailGenerator::sharedGenerator()
                     .generateBestRepresentationForRequest_completionHandler(&request, &done);
             }
@@ -1135,20 +945,23 @@ impl Island {
     }
 
     fn scroll_by(&mut self, delta: f64) {
-        let limit = (self.shelf.items.len() as f64 * TILE - SHELF_WIDTH).max(0.0);
-        self.scroll = (self.scroll + delta).clamp(0.0, limit);
-        self.update();
+        let limit = match self.open {
+            Some(Tab::Clips) => self.clips.len() as f64 * ROW - 96.0,
+            _ => self.shelf.items.len() as f64 * TILE - SHELF_WIDTH,
+        };
+        self.scroll = (self.scroll + delta).clamp(0.0, limit.max(0.0));
+        self.refresh();
     }
 
     pub fn scroll(&mut self, dx: f64, dy: f64, began: bool, ended: bool) {
-        if self.open == Some(Tab::Shelf) {
+        if matches!(self.open, Some(Tab::Shelf | Tab::Clips)) {
             let delta = if dx.abs() > dy.abs() { dx } else { dy };
-            if delta != 0.0 && !self.shelf.items.is_empty() {
+            if delta != 0.0 {
                 self.scroll_by(-delta);
             }
             return;
         }
-        if began {
+        if began && settings::on(Key::Swipe) {
             self.swipe = Some(0.0);
         }
         if let Some(total) = &mut self.swipe {
@@ -1156,9 +969,14 @@ impl Island {
             let total = *total;
             if total.abs() > 45.0 && self.media.is_some() {
                 self.swipe = None;
-                let command = if total < 0.0 { media::NEXT } else { media::PREVIOUS };
-                layers::spring_number(&self.scene.content, "transform.translation.x", total.signum() * 14.0, OPEN);
-                self.perform(Act::Command(command));
+                if let Some(surface) = self.front() {
+                    surface.nudge(total.signum() * 14.0);
+                }
+                self.perform(Act::Command(if total < 0.0 {
+                    media::NEXT
+                } else {
+                    media::PREVIOUS
+                }));
             }
         }
         if ended {
@@ -1166,15 +984,16 @@ impl Island {
         }
     }
 
-    pub fn drag_entered(&mut self) -> bool {
+    pub fn drag_entered(&mut self, index: usize) -> bool {
         if self.locked || self.dragging_out {
             return false;
         }
+        self.active = index;
         self.dragging = true;
         self.hovering = true;
-        self.hover_id += 1;
+        self.hover_round += 1;
         if self.open == Some(Tab::Shelf) {
-            self.update();
+            self.refresh();
         } else {
             self.open(Tab::Shelf);
         }
@@ -1186,7 +1005,8 @@ impl Island {
     }
 
     pub fn dropping_on_airdrop(&self) -> bool {
-        contains(self.airdrop_area(), self.point())
+        self.front()
+            .is_some_and(|surface| contains(Painter::airdrop_area(surface.place), surface.point()))
     }
 
     pub fn dropped(&mut self, urls: &[Retained<NSURL>]) {
@@ -1195,33 +1015,44 @@ impl Island {
             self.shelf.add(url);
         }
         self.request_previews();
-        self.update();
+        self.refresh();
         if !self.inside() {
             self.leave();
         }
     }
 
     pub fn demo(&mut self, step: u32) {
-        let sample = |plugged, charging, percent| Power { percent, plugged, charging };
         let real = self.power;
         match step {
             0 => {
-                self.power = sample(true, true, 64.0);
+                self.power = Power {
+                    percent: 64.0,
+                    plugged: true,
+                    charging: true,
+                };
                 self.notify(self.power_notice());
                 self.power = real;
             }
             1 => self.event(Event::LowPower(true)),
             2 => {
                 let name = t("Nie przeszkadzać", "Do Not Disturb").into();
-                self.focus = None;
-                self.event(Event::Focus(Some(Focus { name, symbol: "moon.fill".into() })));
+                self.event(Event::Focus(Some(Focus {
+                    name,
+                    symbol: "moon.fill".into(),
+                })));
                 self.focus = None;
             }
             3 => self.event(Event::Headphones("AirPods Pro".into())),
-            4 => self.event(Event::Call(Some(Call { pid: std::process::id() as i32, name: "Demo".into() }))),
-            5 => self.open(Tab::Call),
-            6 => self.open(Tab::Music),
-            7 => self.open(Tab::Shelf),
+            4 => self.event(Event::Volume(0.6, false)),
+            5 => self.event(Event::Call(Some(Call {
+                pid: std::process::id() as i32,
+                name: "Demo".into(),
+            }))),
+            6 => self.open(Tab::Call),
+            7 => self.open(Tab::Music),
+            8 => self.open(Tab::Shelf),
+            9 => self.open(Tab::Timer),
+            10 => self.open(Tab::Calendar),
             _ => {
                 self.open = None;
                 self.event(Event::Call(None));
@@ -1234,60 +1065,58 @@ impl Island {
     }
 }
 
-#[cfg(feature = "e2e")]
-impl Island {
-    pub fn center(&self, act: Act) -> Option<CGPoint> {
-        let area = self.scene.hits.iter().find(|hit| hit.act == act)?.area;
-        Some(CGPoint::new(
-            self.top.x + area.origin.x + area.size.width / 2.0,
-            self.top.y + area.origin.y + area.size.height / 2.0,
-        ))
-    }
-
-    pub fn surface(&self) -> (Retained<Sensor>, isize) {
-        (self.view.clone(), self.sensor.windowNumber())
-    }
-
-    pub fn opened(&self) -> Option<Tab> {
-        self.open
-    }
-
-    pub fn files(&self) -> Vec<std::path::PathBuf> {
-        self.shelf.items.iter().map(|item| item.path.clone()).collect()
-    }
-
-    pub fn away(&self) -> CGPoint {
-        CGPoint::new(self.top.x, self.top.y - 500.0)
-    }
-
-    pub fn notch_center(&self) -> CGPoint {
-        CGPoint::new(self.top.x + 20.0, self.top.y - self.notch.height / 2.0)
-    }
-
-    pub fn media(&self) -> Option<&Media> {
-        self.media.as_ref()
-    }
-}
-
 struct Picture(Retained<NSImage>);
 unsafe impl Send for Picture {}
 
-fn state(on: bool) -> String {
-    if on { t("Włączone", "On") } else { t("Wyłączone", "Off") }.into()
-}
-
-fn contains(area: CGRect, point: CGPoint) -> bool {
-    (area.origin.x..=area.origin.x + area.size.width).contains(&point.x)
-        && (area.origin.y..=area.origin.y + area.size.height).contains(&point.y)
+fn state(on: bool, tint: Rgb) -> Value {
+    Value::Text(
+        if on {
+            t("Włączone", "On")
+        } else {
+            t("Wyłączone", "Off")
+        }
+        .into(),
+        tint,
+    )
 }
 
 pub fn airdrop(urls: &[Retained<NSURL>]) {
     if urls.is_empty() {
         return;
     }
-    let urls: Vec<_> = urls.iter().map(|url| Retained::into_super(url.retain())).collect();
-    if let Some(service) = NSSharingService::sharingServiceNamed(unsafe { NSSharingServiceNameSendViaAirDrop }) {
-        unsafe { service.performWithItems(&NSArray::from_retained_slice(&urls).cast_unchecked()) };
+    let urls: Vec<_> = urls
+        .iter()
+        .map(|url| Retained::into_super(url.retain()))
+        .collect();
+    if let Some(service) =
+        NSSharingService::sharingServiceNamed(unsafe { NSSharingServiceNameSendViaAirDrop })
+    {
+        unsafe { service.performWithItems(NSArray::from_retained_slice(&urls).cast_unchecked()) };
+    }
+}
+
+#[cfg(feature = "e2e")]
+impl Island {
+    pub fn surface(&self) -> &Surface {
+        &self.surfaces[self.active]
+    }
+
+    pub fn opened(&self) -> Option<Tab> {
+        self.open
+    }
+
+    pub fn set_timer(&mut self, seconds: f64) {
+        self.timer = Some(Timer {
+            total: seconds,
+            end: now() + seconds,
+            paused: None,
+        });
+        self.run_timer();
+    }
+
+    pub fn plan(&mut self, meetings: Vec<Meeting>) {
+        self.meetings = meetings;
+        self.refresh();
     }
 }
 
@@ -1296,17 +1125,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_grows_an_hour_field() {
-        assert_eq!(clock(-4.0), "0:00");
-        assert_eq!(clock(65.9), "1:05");
-        assert_eq!(clock(3661.0), "1:01:01");
-    }
-
-    #[test]
-    fn hit_areas_hang_from_the_top_edge() {
-        let area = rect(-10.0, 0.0, 20.0, 5.0);
-        assert!(contains(area, CGPoint::new(0.0, 0.0)));
-        assert!(contains(area, CGPoint::new(10.0, -5.0)));
-        assert!(!contains(area, CGPoint::new(0.0, 1.0)));
+    fn a_paused_timer_keeps_its_time() {
+        let mut timer = Timer {
+            total: 60.0,
+            end: now() + 30.0,
+            paused: None,
+        };
+        timer.toggle();
+        let left = timer.left();
+        assert!((29.0..=30.0).contains(&left));
+        timer.end = 0.0;
+        assert_eq!(timer.left(), left);
+        timer.toggle();
+        assert!((timer.left() - left).abs() < 0.5);
     }
 }

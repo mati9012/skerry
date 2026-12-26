@@ -12,27 +12,31 @@ use objc2_app_kit::NSRunningApplication;
 use objc2_core_audio::{
     AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize,
     AudioObjectHasProperty, AudioObjectID, AudioObjectPropertyAddress, AudioObjectSetPropertyData,
-    kAudioDevicePropertyMute, kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBluetooth,
-    kAudioDeviceTransportTypeBluetoothLE, kAudioHardwarePropertyDefaultInputDevice,
-    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyProcessObjectList,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioProcessPropertyBundleID,
+    kAudioDevicePropertyMute, kAudioDevicePropertyTransportType,
+    kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioProcessPropertyBundleID,
     kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput,
     kAudioProcessPropertyPID,
 };
 use objc2_core_foundation::{CFDictionary, CFRetained, CFRunLoop, CFString, kCFRunLoopDefaultMode};
 use objc2_core_graphics::CGSessionCopyCurrentDictionary;
 use objc2_foundation::{
-    NSArray, NSBundle, NSData, NSDictionary, NSDistributedNotificationCenter, NSJSONReadingOptions,
-    NSJSONSerialization, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber,
-    NSProcessInfo, NSProcessInfoPowerStateDidChangeNotification, NSString,
+    NSArray, NSBundle, NSDictionary, NSDistributedNotificationCenter, NSNotification,
+    NSNotificationCenter, NSNotificationName, NSNumber, NSProcessInfo,
+    NSProcessInfoPowerStateDidChangeNotification, NSString,
 };
 use objc2_io_kit::{
     IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription,
     IOPSNotificationCreateRunLoopSource,
 };
+use serde_json::Value;
 
 use crate::after;
+
+const VIRTUAL_MAIN_VOLUME: u32 = u32::from_be_bytes(*b"vmvc");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Power {
@@ -60,6 +64,8 @@ pub enum Event {
     Headphones(String),
     Call(Option<Call>),
     Locked(bool),
+    Volume(f64, bool),
+    Brightness(f64),
 }
 
 type Handler = fn(Event);
@@ -69,10 +75,12 @@ thread_local! {
     static WATCHED: RefCell<HashSet<AudioObjectID>> = RefCell::new(HashSet::new());
     static CALL: RefCell<Option<Call>> = const { RefCell::new(None) };
     static OUTPUT: Cell<AudioObjectID> = const { Cell::new(0) };
+    static OUTPUTS: RefCell<HashSet<AudioObjectID>> = RefCell::new(HashSet::new());
+    static VOLUME: Cell<Option<(f64, bool)>> = const { Cell::new(None) };
     static FOCUS: RefCell<Option<Focus>> = const { RefCell::new(None) };
 }
 
-fn emit(event: Event) {
+pub fn emit(event: Event) {
     if let Some(handler) = HANDLER.get() {
         handler(event);
     }
@@ -94,7 +102,8 @@ fn watch_power() {
         }
     }
     unsafe {
-        if let Some(source) = IOPSNotificationCreateRunLoopSource(Some(changed), std::ptr::null_mut())
+        if let Some(source) =
+            IOPSNotificationCreateRunLoopSource(Some(changed), std::ptr::null_mut())
             && let Some(main) = CFRunLoop::main()
         {
             main.add_source(Some(&source), kCFRunLoopDefaultMode);
@@ -112,7 +121,8 @@ pub fn power() -> Option<Power> {
         IOPSGetPowerSourceDescription(Some(&info), Some(&*Retained::as_ptr(&source).cast()))
     }?;
     let details: &CFDictionary = &details;
-    let details: &NSDictionary<NSString, AnyObject> = unsafe { &*std::ptr::from_ref(details).cast() };
+    let details: &NSDictionary<NSString, AnyObject> =
+        unsafe { &*std::ptr::from_ref(details).cast() };
     let number = |key: &str| {
         details
             .objectForKey(&NSString::from_str(key))
@@ -122,7 +132,8 @@ pub fn power() -> Option<Power> {
         .objectForKey(&NSString::from_str("Power Source State"))
         .and_then(|value| value.downcast::<NSString>().ok())?;
     Some(Power {
-        percent: number("Current Capacity")?.as_f64() * 100.0 / number("Max Capacity")?.as_f64().max(1.0),
+        percent: number("Current Capacity")?.as_f64() * 100.0
+            / number("Max Capacity")?.as_f64().max(1.0),
         plugged: state.to_string() == "AC Power",
         charging: number("Is Charging").is_some_and(|value| value.as_bool()),
     })
@@ -132,7 +143,7 @@ pub fn low_power() -> bool {
     NSProcessInfo::processInfo().isLowPowerModeEnabled()
 }
 
-fn observe(center: &NSNotificationCenter, name: &NSNotificationName, work: fn()) {
+pub fn observe(center: &NSNotificationCenter, name: &NSNotificationName, work: fn()) {
     let block = RcBlock::new(move |_: NonNull<NSNotification>| {
         DispatchQueue::main().exec_async(work);
     });
@@ -154,7 +165,8 @@ pub fn locked() -> bool {
         return false;
     };
     let session: &CFDictionary = &session;
-    let session: &NSDictionary<NSString, AnyObject> = unsafe { &*std::ptr::from_ref(session).cast() };
+    let session: &NSDictionary<NSString, AnyObject> =
+        unsafe { &*std::ptr::from_ref(session).cast() };
     session
         .objectForKey(&NSString::from_str("CGSSessionScreenIsLocked"))
         .and_then(|value| value.downcast::<NSNumber>().ok())
@@ -163,12 +175,20 @@ pub fn locked() -> bool {
 
 fn watch_lock() {
     let center = NSDistributedNotificationCenter::defaultCenter();
-    observe(&center, &NSString::from_str("com.apple.screenIsLocked"), || {
-        emit(Event::Locked(true));
-    });
-    observe(&center, &NSString::from_str("com.apple.screenIsUnlocked"), || {
-        emit(Event::Locked(false));
-    });
+    observe(
+        &center,
+        &NSString::from_str("com.apple.screenIsLocked"),
+        || {
+            emit(Event::Locked(true));
+        },
+    );
+    observe(
+        &center,
+        &NSString::from_str("com.apple.screenIsUnlocked"),
+        || {
+            emit(Event::Locked(false));
+        },
+    );
 }
 
 fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
@@ -196,6 +216,20 @@ fn read<T: Copy>(object: AudioObjectID, selector: u32, scope: u32, empty: T) -> 
     (status == 0).then_some(value)
 }
 
+fn write<T: Copy>(object: AudioObjectID, selector: u32, scope: u32, mut value: T) {
+    let mut address = address(selector, scope);
+    unsafe {
+        AudioObjectSetPropertyData(
+            object,
+            NonNull::from(&mut address),
+            0,
+            std::ptr::null(),
+            size_of::<T>() as u32,
+            NonNull::from(&mut value).cast(),
+        );
+    }
+}
+
 fn global<T: Copy>(object: AudioObjectID, selector: u32, empty: T) -> Option<T> {
     read(object, selector, kAudioObjectPropertyScopeGlobal, empty)
 }
@@ -208,7 +242,10 @@ fn read_string(object: AudioObjectID, selector: u32) -> Option<String> {
 
 fn processes() -> Vec<AudioObjectID> {
     let system = kAudioObjectSystemObject as AudioObjectID;
-    let mut address = address(kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal);
+    let mut address = address(
+        kAudioHardwarePropertyProcessObjectList,
+        kAudioObjectPropertyScopeGlobal,
+    );
     let mut size = 0;
     unsafe {
         if AudioObjectGetPropertyDataSize(
@@ -233,7 +270,11 @@ fn processes() -> Vec<AudioObjectID> {
             NonNull::from(&mut size),
             NonNull::new_unchecked(list.as_mut_ptr()).cast(),
         );
-        list.truncate(if status == 0 { size as usize / size_of::<AudioObjectID>() } else { 0 });
+        list.truncate(if status == 0 {
+            size as usize / size_of::<AudioObjectID>()
+        } else {
+            0
+        });
         list
     }
 }
@@ -249,8 +290,8 @@ unsafe extern "C-unwind" fn audio_changed(
     0
 }
 
-fn listen(object: AudioObjectID, selector: u32) {
-    let mut address = address(selector, kAudioObjectPropertyScopeGlobal);
+fn listen(object: AudioObjectID, selector: u32, scope: u32) {
+    let mut address = address(selector, scope);
     unsafe {
         AudioObjectAddPropertyListener(
             object,
@@ -264,8 +305,66 @@ fn listen(object: AudioObjectID, selector: u32) {
 fn watch_audio() {
     let system = kAudioObjectSystemObject as AudioObjectID;
     OUTPUT.set(global(system, kAudioHardwarePropertyDefaultOutputDevice, 0).unwrap_or(0));
-    listen(system, kAudioHardwarePropertyDefaultOutputDevice);
-    listen(system, kAudioHardwarePropertyProcessObjectList);
+    listen(
+        system,
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    listen(
+        system,
+        kAudioHardwarePropertyProcessObjectList,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    watch_volume(OUTPUT.get());
+    refresh_audio();
+}
+
+fn watch_volume(output: AudioObjectID) {
+    if OUTPUTS.with_borrow_mut(|known| known.insert(output)) {
+        listen(output, VIRTUAL_MAIN_VOLUME, kAudioObjectPropertyScopeOutput);
+        listen(
+            output,
+            kAudioDevicePropertyMute,
+            kAudioObjectPropertyScopeOutput,
+        );
+    }
+    VOLUME.set(volume());
+}
+
+pub fn volume() -> Option<(f64, bool)> {
+    let output = OUTPUT.get();
+    let level: f32 = read(
+        output,
+        VIRTUAL_MAIN_VOLUME,
+        kAudioObjectPropertyScopeOutput,
+        0.0,
+    )?;
+    let silent = read(
+        output,
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeOutput,
+        0u32,
+    ) == Some(1);
+    Some((f64::from(level), silent))
+}
+
+pub fn set_volume(level: f64) {
+    write(
+        OUTPUT.get(),
+        VIRTUAL_MAIN_VOLUME,
+        kAudioObjectPropertyScopeOutput,
+        level as f32,
+    );
+    set_silent(level == 0.0);
+}
+
+pub fn set_silent(silent: bool) {
+    write(
+        OUTPUT.get(),
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeOutput,
+        u32::from(silent),
+    );
     refresh_audio();
 }
 
@@ -273,11 +372,25 @@ fn refresh_audio() {
     let system = kAudioObjectSystemObject as AudioObjectID;
     let output = global(system, kAudioHardwarePropertyDefaultOutputDevice, 0).unwrap_or(0);
     if OUTPUT.replace(output) != output {
+        watch_volume(output);
         let transport = global(output, kAudioDevicePropertyTransportType, 0);
-        if [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].map(Some).contains(&transport) && let Some(name) = read_string(output, kAudioObjectPropertyName)
+        if [
+            kAudioDeviceTransportTypeBluetooth,
+            kAudioDeviceTransportTypeBluetoothLE,
+        ]
+        .map(Some)
+        .contains(&transport)
+            && let Some(name) = read_string(output, kAudioObjectPropertyName)
         {
             emit(Event::Headphones(name));
         }
+    }
+
+    let volume = volume();
+    if VOLUME.replace(volume) != volume
+        && let Some((level, silent)) = volume
+    {
+        emit(Event::Volume(level, silent));
     }
 
     let processes = processes();
@@ -285,7 +398,11 @@ fn refresh_audio() {
         watched.retain(|process| processes.contains(process));
         for &process in &processes {
             if watched.insert(process) {
-                listen(process, kAudioProcessPropertyIsRunningInput);
+                listen(
+                    process,
+                    kAudioProcessPropertyIsRunningInput,
+                    kAudioObjectPropertyScopeGlobal,
+                );
             }
         }
     });
@@ -307,18 +424,30 @@ fn find_call(processes: &[AudioObjectID]) -> Option<Call> {
                 Some((process, owner(pid)))
             })
     };
-    let speaking: HashSet<i32> = running(kAudioProcessPropertyIsRunningOutput).map(|(_, pid)| pid).collect();
+    let speaking: HashSet<i32> = running(kAudioProcessPropertyIsRunningOutput)
+        .map(|(_, pid)| pid)
+        .collect();
     running(kAudioProcessPropertyIsRunningInput).find_map(|(process, owner)| {
         if !speaking.contains(&owner) {
             return None;
         }
-        if read_string(process, kAudioProcessPropertyBundleID).is_some_and(|id| id == "com.apple.avconferenced") {
-            return Some(Call { pid: owner, name: "FaceTime".into() });
+        if read_string(process, kAudioProcessPropertyBundleID)
+            .is_some_and(|id| id == "com.apple.avconferenced")
+        {
+            return Some(Call {
+                pid: owner,
+                name: "FaceTime".into(),
+            });
         }
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(owner)?;
         let bundle = app.bundleIdentifier()?.to_string();
         if bundle.starts_with("com.apple.")
-            && !["com.apple.FaceTime", "com.apple.mobilephone", "com.apple.Safari"].contains(&bundle.as_str())
+            && ![
+                "com.apple.FaceTime",
+                "com.apple.mobilephone",
+                "com.apple.Safari",
+            ]
+            .contains(&bundle.as_str())
         {
             return None;
         }
@@ -334,7 +463,10 @@ fn find_call(processes: &[AudioObjectID]) -> Option<Call> {
         if category.ends_with(".music") || category.ends_with(".video") {
             return None;
         }
-        Some(Call { pid: owner, name: app.localizedName()?.to_string() })
+        Some(Call {
+            pid: owner,
+            name: app.localizedName()?.to_string(),
+        })
     })
 }
 
@@ -350,29 +482,32 @@ unsafe extern "C" {
 }
 
 fn microphone() -> Option<AudioObjectID> {
-    let device = global(kAudioObjectSystemObject as AudioObjectID, kAudioHardwarePropertyDefaultInputDevice, 0)?;
+    let device = global(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyDefaultInputDevice,
+        0,
+    )?;
     let mut address = address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput);
     unsafe { AudioObjectHasProperty(device, NonNull::from(&mut address)) }.then_some(device)
 }
 
 pub fn muted() -> Option<bool> {
-    read(microphone()?, kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput, 0u32).map(|value| value == 1)
+    read(
+        microphone()?,
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeInput,
+        0u32,
+    )
+    .map(|value| value == 1)
 }
 
 pub fn toggle_mute() {
-    let (Some(device), Some(muted)) = (microphone(), muted()) else {
-        return;
-    };
-    let mut address = address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput);
-    let mut value = u32::from(!muted);
-    unsafe {
-        AudioObjectSetPropertyData(
+    if let (Some(device), Some(muted)) = (microphone(), muted()) {
+        write(
             device,
-            NonNull::from(&mut address),
-            0,
-            std::ptr::null(),
-            size_of::<u32>() as u32,
-            NonNull::from(&mut value).cast(),
+            kAudioDevicePropertyMute,
+            kAudioObjectPropertyScopeInput,
+            u32::from(!muted),
         );
     }
 }
@@ -419,7 +554,8 @@ fn watch_focus() {
     }
     FOCUS.set(read_focus(&focus_folder()));
     std::thread::spawn(|| {
-        let Ok(path) = std::ffi::CString::new(focus_folder().into_os_string().into_encoded_bytes()) else {
+        let Ok(path) = std::ffi::CString::new(focus_folder().into_os_string().into_encoded_bytes())
+        else {
             return;
         };
         unsafe {
@@ -458,33 +594,16 @@ fn read_focus(folder: &Path) -> Option<Focus> {
     parse_focus(&assertions, &modes)
 }
 
-fn json(bytes: &[u8]) -> Option<Retained<AnyObject>> {
-    NSJSONSerialization::JSONObjectWithData_options_error(&NSData::with_bytes(bytes), NSJSONReadingOptions(0)).ok()
-}
-
-fn dig(value: Retained<AnyObject>, path: &[&str]) -> Option<Retained<AnyObject>> {
-    path.iter().try_fold(value, |value, key| match key.parse::<usize>() {
-        Ok(index) => {
-            let list = value.downcast::<NSArray>().ok()?;
-            (index < list.count()).then(|| list.objectAtIndex(index))
-        }
-        Err(_) => value.downcast::<NSDictionary>().ok()?.objectForKey(&NSString::from_str(key)),
-    })
-}
-
 fn parse_focus(assertions: &[u8], modes: &[u8]) -> Option<Focus> {
-    let id = dig(
-        json(assertions)?,
-        &["data", "0", "storeAssertionRecords", "0", "assertionDetails", "assertionDetailsModeIdentifier"],
-    )?
-    .downcast::<NSString>()
-    .ok()?
-    .to_string();
-    let detail = |key| {
-        dig(json(modes)?, &["data", "0", "modeConfigurations", &id, "mode", key])?
-            .downcast::<NSString>()
-            .ok()
-            .map(|value| value.to_string())
+    let assertions: Value = serde_json::from_slice(assertions).ok()?;
+    let id = assertions["data"][0]["storeAssertionRecords"][0]["assertionDetails"]
+        ["assertionDetailsModeIdentifier"]
+        .as_str()?;
+    let modes: Value = serde_json::from_slice(modes).unwrap_or_default();
+    let detail = |key: &str| {
+        modes["data"][0]["modeConfigurations"][id]["mode"][key]
+            .as_str()
+            .map(String::from)
     };
     Some(Focus {
         name: if id == "com.apple.donotdisturb.mode.default" {
@@ -509,14 +628,25 @@ mod tests {
     #[test]
     fn reads_the_active_focus() {
         let focus = parse_focus(&active("com.x.work"), MODES).unwrap();
-        assert_eq!((focus.name.as_str(), focus.symbol.as_str()), ("Praca", "briefcase.fill"));
-        assert_eq!(parse_focus(&active("com.apple.donotdisturb.mode.default"), b"").unwrap().symbol, "moon.fill");
+        assert_eq!(
+            (focus.name.as_str(), focus.symbol.as_str()),
+            ("Praca", "briefcase.fill")
+        );
+        assert_eq!(
+            parse_focus(&active("com.apple.donotdisturb.mode.default"), b"")
+                .unwrap()
+                .symbol,
+            "moon.fill"
+        );
     }
 
     #[test]
     fn no_focus_when_nothing_is_asserted() {
         assert_eq!(parse_focus(br#"{"data":[{}]}"#, MODES), None);
-        assert_eq!(parse_focus(br#"{"data":[{"storeAssertionRecords":[]}]}"#, MODES), None);
+        assert_eq!(
+            parse_focus(br#"{"data":[{"storeAssertionRecords":[]}]}"#, MODES),
+            None
+        );
         assert_eq!(parse_focus(b"broken", MODES), None);
     }
 
@@ -525,7 +655,11 @@ mod tests {
         let processes = processes();
         for &process in &processes {
             if let Some(pid) = global(process, kAudioProcessPropertyPID, 0i32) {
-                println!("{pid} {} {:?}", owner(pid), read_string(process, kAudioProcessPropertyBundleID));
+                println!(
+                    "{pid} {} {:?}",
+                    owner(pid),
+                    read_string(process, kAudioProcessPropertyBundleID)
+                );
                 assert!(owner(pid) == pid || owner(pid) > 0);
             }
         }

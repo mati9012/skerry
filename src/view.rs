@@ -19,7 +19,8 @@ use objc2_foundation::{
     NSURL,
 };
 
-use crate::island::{Act, Hit, airdrop};
+use crate::island::airdrop;
+use crate::scenes::{Act, Hit};
 use crate::{shelf, with};
 
 define_class!(
@@ -58,6 +59,7 @@ define_class!(
 
 #[derive(Default)]
 pub struct Press {
+    surface: Cell<usize>,
     item: RefCell<Option<(Retained<NSURL>, Retained<NSImage>)>>,
     start: Cell<CGPoint>,
     dragged: Cell<bool>,
@@ -80,12 +82,12 @@ define_class!(
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _: &NSEvent) {
-            with(|ui| ui.mouse_entered());
+            with(|ui| ui.mouse_entered(self.ivars().surface.get()));
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _: &NSEvent) {
-            with(|ui| ui.mouse_exited());
+            with(|ui| ui.mouse_exited(self.ivars().surface.get()));
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -138,7 +140,7 @@ define_class!(
 
         #[unsafe(method(menuForEvent:))]
         fn menu(&self, _: &NSEvent) -> *mut NSMenu {
-            if with(|ui| ui.locked()).unwrap_or(true) {
+            if with(|ui| ui.locked).unwrap_or(true) {
                 return std::ptr::null_mut();
             }
             Retained::autorelease_return(crate::menu(self.mtm()))
@@ -176,7 +178,7 @@ define_class!(
     unsafe impl NSDraggingDestination for Sensor {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, _: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if with(|ui| ui.drag_entered()).unwrap_or(false) {
+            if with(|ui| ui.drag_entered(self.ivars().surface.get())).unwrap_or(false) {
                 NSDragOperation::Copy
             } else {
                 NSDragOperation::None
@@ -220,9 +222,12 @@ fn receive(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
         .filter_map(|object| object.downcast::<NSFilePromiseReceiver>().ok())
         .collect();
     with(|ui| ui.dropped(&[]));
-    let folder = NSURL::fileURLWithPath(&NSString::from_str(&shelf::received_folder().to_string_lossy()));
+    let folder = NSURL::fileURLWithPath(&NSString::from_str(
+        &shelf::received_folder().to_string_lossy(),
+    ));
     let ready = unsafe {
-        NSFileManager::defaultManager().createDirectoryAtURL_withIntermediateDirectories_attributes_error(&folder, true, None)
+        NSFileManager::defaultManager()
+            .createDirectoryAtURL_withIntermediateDirectories_attributes_error(&folder, true, None)
     };
     if ready.is_err() {
         return false;
@@ -257,8 +262,11 @@ fn receive(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
 }
 
 impl Sensor {
-    pub fn new(mtm: MainThreadMarker) -> Retained<Sensor> {
-        let this = Sensor::alloc(mtm).set_ivars(Press::default());
+    pub fn new(mtm: MainThreadMarker, surface: usize) -> Retained<Sensor> {
+        let this = Sensor::alloc(mtm).set_ivars(Press {
+            surface: Cell::new(surface),
+            ..Press::default()
+        });
         let view: Retained<Sensor> = unsafe { msg_send![super(this), init] };
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
@@ -274,7 +282,7 @@ impl Sensor {
         };
         view.addTrackingArea(&area);
         let mut types = NSFilePromiseReceiver::readableDraggedTypes().to_vec();
-        types.push(unsafe { NSPasteboardTypeFileURL }.to_owned().into());
+        types.push(unsafe { NSPasteboardTypeFileURL }.to_owned());
         view.registerForDraggedTypes(&NSArray::from_retained_slice(&types));
         view
     }

@@ -14,18 +14,22 @@
 
 ## Czym Skerry się wyróżnia
 
-1. Wydajność: brak odpytywania w tle, wszystko na zdarzeniach systemu, a animacje liczy WindowServer.
+1. Wydajność: brak odpytywania w tle, wszystko na zdarzeniach systemu (wyjątek: historia kopiowania, domyślnie wyłączona), a animacje liczy WindowServer.
 2. Ekran blokady, rozmowy i schowek w jednej aplikacji.
 3. Dwie aktywności naraz: wyspa z rozmową i odrywająca się bańka z muzyką.
 
 ## Budowa
 
-- `src/island.rs`: stan wyspy, układ i zachowanie
+- `src/island.rs`: stan wyspy i zachowanie
+- `src/scenes.rs`: wygląd każdego widoku
+- `src/surface.rs`: okna i animacje, po jednym zestawie na ekran
 - `src/layers.rs`: sprężyny, rozmycie, tekst i symbole na Core Animation
 - `src/view.rs`: mysz, przeciąganie i dostępność
 - `src/media.rs`, `helper/`: „teraz odtwarzane”. Od macOS 15.4 MediaRemote odpowiada tylko procesom Apple, więc biblioteka w Rust działa wewnątrz `/usr/bin/perl`.
 - `src/system.rs`: zasilanie, niskie zużycie, skupienie, słuchawki, rozmowy, blokada
 - `src/shelf.rs`: schowek na pliki (zapamiętuje położenie, nie kopiuje ani nie usuwa oryginałów)
+- `src/levels.rs`: klawisze głośności i jasności
+- `src/calendar.rs`, `src/lyrics.rs`, `src/clips.rs`, `src/claude.rs`, `src/update.rs`: spotkania, teksty, historia kopiowania, zgody Claude Code, aktualizacje
 - `src/lock.rs`: okno nad ekranem blokady przez prywatne SkyLight
 
 MediaRemote i SkyLight to prywatne API: aktualizacja macOS może je zepsuć, a Mac App Store takiej aplikacji nie przyjmie.
@@ -36,12 +40,18 @@ MediaRemote i SkyLight to prywatne API: aktualizacja macOS może je zepsuć, a M
 - [x] Muzyka, zasilanie, niskie zużycie, skupienie, słuchawki, rozmowy
 - [x] Schowek na pliki i AirDrop
 - [x] Ekran blokady
+- [x] Ikona, aktualizacje, minutnik, kalendarz, głośność i jasność, kilka ekranów, ustawienia
+- [x] Teksty, losowo/powtarzaj/lubię, historia kopiowania, zgody Claude Code
+- [ ] Developer ID i notaryzacja (płatne konto Apple Developer)
 - [ ] Dzwoniące połączenie z nazwą kontaktu
-- [ ] Ikona, Developer ID i notaryzacja
-- [ ] Minutnik, kalendarz, głośność i jasność
+
+## Sprawdzone trudne rzeczy
+
+- **Powiadomienia:** oficjalnego API nie ma. Da się je odczytywać przez Dostępność z okna Centrum powiadomień, ale tytuł i treść przychodzą zlepione w jeden tekst, a układ zmienia się między wersjami macOS.
+- **Aktywności na żywo z iPhone'a:** macOS sam pokazuje je na pasku menu. Nie znalazłem publicznego API, którym inna aplikacja mogłaby je odczytać.
 
 ## Uruchamianie
 
 - `./bundle.sh` buduje `dist/Skerry.app`
 - `cargo test --release` uruchamia testy jednostkowe
-- `./e2e.sh` klika w prawdziwą wyspę (na ok. 10 s przejmuje mysz, schowek wersji testowej musi być pusty)
+- `./e2e.sh` klika w prawdziwą wyspę (na ok. 25 s przejmuje mysz, schowek wersji testowej musi być pusty)
