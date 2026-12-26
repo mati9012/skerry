@@ -584,7 +584,7 @@ impl Painter<'_> {
         let room = free - 41.0 - 25.0 * extra.len() as f64;
         if self.update.is_some() && room >= 60.0 {
             let frame = rect(x - 58.0, middle - 10.0, 58.0, 20.0);
-            scene.pill(t("Pobierz", "Download"), BLUE, 1.0, frame, Act::Download);
+            scene.pill(t("Pobierz", "Update"), BLUE, 1.0, frame, Act::Download);
             x -= 60.0;
         } else if room >= 31.0 {
             let tint = match self.power {

@@ -23,6 +23,7 @@ use crate::media;
 use crate::scenes::Act;
 use crate::settings::{self, Key};
 use crate::system::{Call, Event};
+use crate::t;
 use crate::update::Update;
 use crate::{after, with};
 
@@ -83,7 +84,7 @@ fn shot(name: &str) {
         .args([
             "-x",
             "-R",
-            "426,0,660,190",
+            "426,0,660,240",
             &format!("{folder}/e-{name}.png"),
         ])
         .status();
@@ -378,12 +379,17 @@ pub fn run() {
                 ui.perform(Act::Open(Tab::Calendar));
                 ui.plan(vec![
                     meeting(
-                        "Standup zespołu",
+                        t("Standup zespołu", "Team standup"),
                         -60.0,
                         BLUE,
                         Some("https://meet.google.com/abc"),
                     ),
-                    meeting("Przegląd projektu Skerry", 4000.0, ORANGE, None),
+                    meeting(
+                        t("Przegląd projektu Skerry", "Skerry design review"),
+                        4000.0,
+                        ORANGE,
+                        None,
+                    ),
                 ]);
             });
         }),
@@ -395,7 +401,7 @@ pub fn run() {
             let clips = settings::on(Key::Clips);
             with(|ui| {
                 ui.plan(Vec::new());
-                ui.copied("pierwszy tekst".into());
+                ui.copied(t("Kup mleko i kawę", "Buy milk and coffee").into());
                 ui.copied("https://github.com/mati9012/skerry".into());
                 ui.perform(Act::Open(Tab::Clips))
             });
@@ -539,7 +545,7 @@ fn ask_claude(command: &str) -> Child {
         .spawn()
         .unwrap();
     let request =
-        json!({"tool_name": "Bash", "cwd": "/tmp/sklep", "tool_input": {"command": command}});
+        json!({"tool_name": "Bash", "cwd": "/tmp/shop", "tool_input": {"command": command}});
     write!(hook.stdin.take().unwrap(), "{request}").unwrap();
     hook
 }
