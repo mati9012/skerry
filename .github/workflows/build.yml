@@ -6,15 +6,15 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   macos:
     runs-on: macos-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - if: github.ref_type == 'tag'
         run: test "${GITHUB_REF_NAME#v}" = "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
       - run: rustup update stable && rustup default stable
@@ -25,5 +25,19 @@ jobs:
         with:
           name: macos
           path: dist/*.dmg
-      - if: github.ref_type == 'tag'
-        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "Skerry ${GITHUB_REF_NAME#v}" --generate-notes
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "Skerry ${GITHUB_REF_NAME#v}" --generate-notes

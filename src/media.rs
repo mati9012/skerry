@@ -134,6 +134,7 @@ impl Player {
         on_end: impl FnOnce() + Send + 'static,
     ) -> Option<Player> {
         let mut child = Command::new("/usr/bin/perl")
+            .env_clear()
             .args(["-MDynaLoader", "-e", LOADER])
             .arg(library()?)
             .stdin(Stdio::piped())
@@ -165,18 +166,21 @@ impl Drop for Player {
 }
 
 fn library() -> Option<PathBuf> {
-    let folder = std::env::current_exe()
-        .ok()?
+    let program = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let folder = program.parent()?;
+    let Ok(bundled) = folder
+        .join("../Frameworks/libskerry_media.dylib")
         .canonicalize()
-        .ok()?
-        .parent()?
-        .to_path_buf();
-    [
-        folder.join("../Frameworks/libskerry_media.dylib"),
-        folder.join("libskerry_media.dylib"),
-    ]
-    .into_iter()
-    .find_map(|path| path.canonicalize().ok())
+    else {
+        return folder.join("libskerry_media.dylib").canonicalize().ok();
+    };
+    let app = folder.ancestors().nth(2)?;
+    let untouched = Command::new("/usr/bin/codesign")
+        .arg("--verify")
+        .arg(app)
+        .status()
+        .is_ok_and(|status| status.success());
+    untouched.then_some(bundled)
 }
 
 #[cfg(test)]

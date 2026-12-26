@@ -127,12 +127,21 @@ fn serve(id: u64, stream: UnixStream) {
 
 fn describe(request: &Value) -> Option<Vec<String>> {
     let input = &request["tool_input"];
-    let count = |key: &str| input[key].as_str().map_or(0, |text| text.lines().count());
+    let part = |key: &str| input[key].as_str().unwrap_or_default();
     let text = match (request["tool_name"].as_str()?, input["file_path"].as_str()) {
         ("Edit", Some(path)) => {
-            format!("{path}\n−{} +{}", count("old_string"), count("new_string"))
+            let all = if input["replace_all"] == true {
+                " (replace_all)"
+            } else {
+                ""
+            };
+            format!(
+                "{path}{all}\n− {}\n+ {}",
+                part("old_string"),
+                part("new_string")
+            )
         }
-        ("Write", Some(path)) => format!("{path}\n+{}", count("content")),
+        ("Write", Some(path)) => format!("{path}\n+ {}", part("content")),
         ("Bash", _) if input["dangerouslyDisableSandbox"] != true => {
             input["command"].as_str()?.into()
         }
@@ -264,6 +273,17 @@ mod tests {
             request(json!({"command": "ls", "dangerouslyDisableSandbox": true}))
                 .contains("Sandbox")
         );
+    }
+
+    #[test]
+    fn edits_show_what_changes_or_cannot_be_allowed() {
+        let edit = |new: &str| {
+            describe(
+                &json!({"tool_name": "Edit", "tool_input": {"file_path": "/a", "old_string": "x", "new_string": new}}),
+            )
+        };
+        assert_eq!(edit("y").unwrap(), ["/a", "− x", "+ y"]);
+        assert_eq!(edit(&"y\n".repeat(20)), None);
     }
 
     #[test]

@@ -239,7 +239,8 @@ impl Island {
         if self.open == Some(Tab::Music)
             && settings::on(Key::Lyrics)
             && !known
-            && media.duration > 1.0
+            && !media.artist.is_empty()
+            && (1.0..lyrics::LONGEST_SONG).contains(&media.duration)
         {
             lyrics::fetch(&media.title, &media.artist, media.duration);
             self.lyrics = Some((song, Lines::new()));
@@ -450,6 +451,11 @@ impl Island {
         }
     }
 
+    pub fn forget_copies(&mut self) {
+        self.clips.clear();
+        self.open = None;
+    }
+
     pub fn copied(&mut self, text: String) {
         clips::remember(&mut self.clips, text);
         if self.open == Some(Tab::Clips) {
@@ -485,9 +491,14 @@ impl Island {
                     .iter()
                     .find(|meeting| meeting.start == start && start > now());
                 if let Some(meeting) = due {
+                    let title = if ui.locked {
+                        t("Spotkanie", "Meeting")
+                    } else {
+                        &meeting.title
+                    };
                     let minutes = ((start - now()) / 60.0).ceil();
                     let value = Value::Text(format!("{} {minutes} min", t("za", "in")), ORANGE);
-                    let notice = Notice::new("calendar", ORANGE, &meeting.title, value);
+                    let notice = Notice::new("calendar", ORANGE, title, value);
                     ui.notify(Notice {
                         act: Some(Act::Open(Tab::Calendar)),
                         ..notice

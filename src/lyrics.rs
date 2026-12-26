@@ -4,12 +4,17 @@ use crate::{net, post};
 
 const SEARCH: &str = "https://lrclib.net/api/search";
 const TOLERANCE: f64 = 3.0;
+pub const LONGEST_SONG: f64 = 900.0;
 
 pub type Lines = Vec<(f64, String)>;
 
 fn stamp(tag: &str) -> Option<f64> {
     let (minutes, seconds) = tag.split_once(':')?;
-    Some(minutes.parse::<u32>().ok()? as f64 * 60.0 + seconds.parse::<f64>().ok()?)
+    let seconds = seconds
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| (0.0..60.0).contains(seconds))?;
+    Some(f64::from(minutes.parse::<u16>().ok()?) * 60.0 + seconds)
 }
 
 fn synced(text: &str) -> Lines {
@@ -90,6 +95,11 @@ mod tests {
         assert_eq!(around(&lines, 0.0), (None, Some(&lines[0])));
         assert_eq!(around(&lines, 6.0), (Some("raz"), Some(&lines[2])));
         assert_eq!(around(&lines, 99.0), (Some("dwa"), None));
+    }
+
+    #[test]
+    fn impossible_times_are_ignored() {
+        assert!(synced("[00:inf]a\n[00:NaN]b\n[00:-5]c\n[99999999:00]d").is_empty());
     }
 
     #[test]

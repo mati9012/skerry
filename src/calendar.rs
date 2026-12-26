@@ -143,7 +143,7 @@ fn link(text: &str) -> Option<String> {
         .filter(|word| word.starts_with("https://"))
         .find(|word| {
             let host = word["https://".len()..]
-                .split(['/', '?', '#', ':', '@'])
+                .split(['/', '\\', '?', '#', ':', '@'])
                 .next()
                 .unwrap_or_default();
             let trusted = |name: &&str| host == *name || host.ends_with(&format!(".{name}"));
@@ -164,5 +164,6 @@ mod tests {
         assert_eq!(link("https://evilzoom.us/j/1"), None);
         assert_eq!(link("https://zoom.us@evil.com/j/1"), None);
         assert_eq!(link("http://zoom.us/j/1"), None);
+        assert_eq!(link(r"https://evil.com\.zoom.us/j/1"), None);
     }
 }

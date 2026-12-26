@@ -111,7 +111,10 @@ impl Menu {
         self.add(menu, title, settings::on(key), move || {
             settings::toggle(key);
             match key {
-                Key::Clips => clips::watch(),
+                Key::Clips => {
+                    with(Island::forget_copies);
+                    clips::watch();
+                }
                 Key::Updates if settings::on(key) => update::check(false),
                 _ => {}
             }
