@@ -48,6 +48,10 @@ pub fn size() -> isize {
     number("size").unwrap_or(0).clamp(0, 2)
 }
 
+pub fn scale() -> f64 {
+    1.0 + 0.15 * size() as f64
+}
+
 pub fn set_size(size: isize) {
     store("size", size);
 }

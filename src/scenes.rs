@@ -515,7 +515,7 @@ impl Painter<'_> {
             Tab::Call => self.paint_call(&mut scene),
             Tab::Claude => self.paint_claude(&mut scene),
         }
-        let scale = 1.0 + 0.15 * settings::size() as f64;
+        let scale = settings::scale();
         if scale > 1.0 {
             scene.scale(scale);
         }
@@ -1094,7 +1094,7 @@ impl Painter<'_> {
     }
 
     pub fn airdrop_area(place: Place) -> CGRect {
-        let scale = 1.0 + 0.15 * settings::size() as f64;
+        let scale = settings::scale();
         rect(
             (-HALF + EDGE) * scale,
             (place.notch.height + 8.0) * scale,
